@@ -40,6 +40,11 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 buzz-core = { workspace = true }
 
+[dev-dependencies]
+# Runtime identity for the TLS ClientHello probe. The secret is generated in
+# the test process and is not stored in the source.
+nostr = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
 

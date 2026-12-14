@@ -79,3 +79,6 @@ nix = { version = "0.31", default-features = false, features = ["signal"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 httparse = "1"
+# Runtime identity for the TLS ClientHello probe. The secret is generated in
+# the test process and is not stored in the source.
+nostr = { workspace = true }
