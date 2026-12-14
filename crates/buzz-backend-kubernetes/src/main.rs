@@ -35,8 +35,9 @@ fn main() {
     // rustls needs a process-level provider before the first TLS connection.
     // The release build compiles every sidecar in one cargo invocation, which
     // unifies the `ring` and `aws-lc-rs` features and leaves rustls unable to
-    // auto-select — so this is an explicit install, not a default.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // auto-select — so this is an explicit install, not a default. aws-lc-rs,
+    // not ring: ring has no hybrid post-quantum key exchange.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {

@@ -34,9 +34,10 @@ where
     // ClientConfig::builder() — specifically the WSS path in publish_ephemeral_event
     // used by `agents draft-create`, `agents draft-update`, and `users set-presence`
     // — panics at rustls crypto/mod.rs. The `let _ =` swallow is intentional: when
-    // buzz-dev-mcp delegates to run_from_args, it has already installed ring; the
-    // double-install returns Err and is harmless.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // buzz-dev-mcp delegates to run_from_args, it has already installed a provider;
+    // the double-install returns Err and is harmless. aws-lc-rs, not ring: ring
+    // has no hybrid post-quantum key exchange (X25519MLKEM768).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
