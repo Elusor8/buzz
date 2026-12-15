@@ -24,13 +24,15 @@ chrono = { workspace = true }
 http = "1"
 http-body-util = "0.1"
 
-# Explicit rustls dep with the ring provider — required to install the
+# Explicit rustls dep with the aws-lc-rs provider — required to install the
 # process-level CryptoProvider at startup. Without it this binary panics on its
 # first TLS connection to the apiserver: the release build compiles every
 # sidecar in one cargo invocation (.github/workflows/release.yml), which unifies
 # both ring and aws-lc-rs features and leaves rustls unable to auto-select a
-# provider. Same dependency and reason as crates/buzz-cli/Cargo.toml.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# provider. aws-lc-rs (not ring) because the apiserver session carries the
+# cluster credential: ring only offers classical key exchange, while aws-lc-rs
+# with `prefer-post-quantum` leads with the hybrid X25519MLKEM768 group.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 
 [dev-dependencies]
 tower = { workspace = true }
