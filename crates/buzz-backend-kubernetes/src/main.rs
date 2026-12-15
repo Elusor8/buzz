@@ -31,12 +31,29 @@ use wire::{Request, Response};
 /// identity (`:214-219`).
 const RELAY_MESH_PROVIDER: &str = "relay-mesh";
 
+fn install_relay_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[cfg(test)]
+#[path = "../../test_support/relay_tls.rs"]
+mod relay_tls;
+
+#[test]
+fn kubernetes_prefers_hybrid_key_exchange() {
+    relay_tls::assert_installed_provider(
+        "kubernetes_prefers_hybrid_key_exchange",
+        install_relay_tls_provider,
+    );
+}
+
 fn main() {
     // rustls needs a process-level provider before the first TLS connection.
     // The release build compiles every sidecar in one cargo invocation, which
     // unifies the `ring` and `aws-lc-rs` features and leaves rustls unable to
-    // auto-select — so this is an explicit install, not a default.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // auto-select — so this is an explicit install, not a default. aws-lc-rs,
+    // not ring: ring has no hybrid post-quantum key exchange.
+    install_relay_tls_provider();
 
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {

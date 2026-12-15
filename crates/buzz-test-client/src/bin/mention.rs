@@ -4,10 +4,26 @@
 use buzz_test_client::BuzzTestClient;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 
+fn install_relay_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[cfg(test)]
+#[path = "../../../test_support/relay_tls.rs"]
+mod relay_tls;
+
+#[test]
+fn mention_prefers_hybrid_key_exchange() {
+    relay_tls::assert_installed_provider(
+        "mention_prefers_hybrid_key_exchange",
+        install_relay_tls_provider,
+    );
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // rustls needs a CryptoProvider even for plain ws:// connections.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_relay_tls_provider();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
         eprintln!("Usage: mention <channel_uuid> <target_pubkey_hex> <message>");

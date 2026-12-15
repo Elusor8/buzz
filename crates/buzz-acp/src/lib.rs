@@ -1517,12 +1517,29 @@ pub fn run() -> Result<()> {
     tokio_main()
 }
 
-#[tokio::main]
-async fn tokio_main() -> Result<()> {
-    // Install the ring crypto provider for rustls (required for wss:// connections).
-    rustls::crypto::ring::default_provider()
+fn install_relay_tls_provider() {
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
+}
+
+#[cfg(test)]
+#[path = "../../test_support/relay_tls.rs"]
+mod relay_tls;
+
+#[test]
+fn acp_prefers_hybrid_key_exchange() {
+    relay_tls::assert_installed_provider(
+        "acp_prefers_hybrid_key_exchange",
+        install_relay_tls_provider,
+    );
+}
+
+#[tokio::main]
+async fn tokio_main() -> Result<()> {
+    // Install the aws-lc-rs crypto provider for rustls (required for wss://
+    // connections). Not ring: ring has no hybrid post-quantum key exchange.
+    install_relay_tls_provider();
     if is_subcommand("models") {
         // Strip the subcommand token so clap doesn't reject it as a positional.
         // Keeps argv[0] (binary name) and passes everything after the subcommand.

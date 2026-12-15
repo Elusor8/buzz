@@ -160,10 +160,27 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(async_main(cmd))
 }
 
+fn install_relay_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[cfg(test)]
+#[path = "../../test_support/relay_tls.rs"]
+mod relay_tls;
+
+#[test]
+fn dev_mcp_prefers_hybrid_key_exchange() {
+    relay_tls::assert_installed_provider(
+        "dev_mcp_prefers_hybrid_key_exchange",
+        install_relay_tls_provider,
+    );
+}
+
 async fn async_main(cmd: String) -> Result<(), Box<dyn std::error::Error>> {
     // HTTPS clients invoked through this MCP process need a Rustls provider;
-    // repeated installation is harmless.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // repeated installation is harmless. aws-lc-rs, not ring: ring has no
+    // hybrid post-quantum key exchange (X25519MLKEM768).
+    install_relay_tls_provider();
 
     // buzz CLI needs tokio (async HTTP client).
     if cmd == "buzz" {
