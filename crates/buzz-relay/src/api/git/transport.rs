@@ -32,8 +32,8 @@ use super::binding::{resolve_repo_binding, RepoBinding};
 use super::cas_publish::{cas_publish, CasError, ParentState, PublishLimits};
 use super::hook::install_hook;
 use super::hydrate::{
-    hydrate_for_read, hydrate_for_write, load_manifest_for_read, HydrateError, HydratedRepo,
-    HydrationOptions,
+    hydrate_for_read, load_manifest_for_read, load_write_parent, materialize_write_parent,
+    HydrateError, HydratedRepo, HydrationOptions,
 };
 use super::manifest_event::{build_ref_state_event, RefStateInputs};
 use crate::state::AppState;
@@ -479,9 +479,30 @@ async fn authorize_git_read(
     owner_hex: &str,
     repo_name: &str,
 ) -> Result<(), Response> {
-    fn denied() -> Response {
-        (StatusCode::NOT_FOUND, "repository not found").into_response()
-    }
+    authorize_repo_channel(db, community, caller, owner_hex, repo_name)
+        .await
+        .map(|_| ())
+}
+
+fn git_repo_denied() -> Response {
+    (StatusCode::NOT_FOUND, "repository not found").into_response()
+}
+
+/// The channel-membership gate behind [`authorize_git_read`], returning the
+/// channel the caller was authorized against.
+///
+/// `receive-pack` keeps that channel id and re-checks the caller's
+/// membership in *it* (via [`authorize_channel_member`]) once the pointer
+/// read finishes and before any pack is downloaded, so a revoke landing
+/// mid-request stops further object-storage work for the same channel.
+async fn authorize_repo_channel(
+    db: &buzz_db::Db,
+    community: buzz_core::CommunityId,
+    caller: &nostr::PublicKey,
+    owner_hex: &str,
+    repo_name: &str,
+) -> Result<uuid::Uuid, Response> {
+    let denied = git_repo_denied;
 
     let Ok(owner_bytes) = hex::decode(owner_hex) else {
         return Err(denied());
@@ -537,15 +558,30 @@ async fn authorize_git_read(
         }
     };
 
+    authorize_channel_member(db, community, channel_id, caller, repo_name).await?;
+    Ok(channel_id)
+}
+
+/// Require the caller's current active membership in `channel_id`.
+///
+/// Fail-closed: non-member, unknown role, and DB errors all deny with the
+/// generic repository-not-found response.
+async fn authorize_channel_member(
+    db: &buzz_db::Db,
+    community: buzz_core::CommunityId,
+    channel_id: uuid::Uuid,
+    caller: &nostr::PublicKey,
+    repo_name: &str,
+) -> Result<(), Response> {
     match db
         .get_member_role(community, channel_id, &caller.to_bytes())
         .await
     {
         Ok(role) if read_role_allows(role.as_deref()) => Ok(()),
-        Ok(_) => Err(denied()),
+        Ok(_) => Err(git_repo_denied()),
         Err(e) => {
-            error!(repo = %repo_name, error = %e, "git read gate: role lookup failed (deny)");
-            Err(denied())
+            error!(repo = %repo_name, error = %e, "git channel gate: role lookup failed (deny)");
+            Err(git_repo_denied())
         }
     }
 }
@@ -1067,16 +1103,21 @@ pub async fn upload_pack(
 ///
 /// Handles push — client sends ref updates + pack data.
 ///
-/// Authorization: NIP-98 authenticates the pusher. The pre-receive hook
-/// installed into the hydrated tempdir calls back to the internal policy
-/// endpoint for ref-level authorization (channel role + protection rules
-/// from kind:30617).
+/// Authorization: NIP-98 authenticates the pusher. Before any git worker or
+/// object-storage read, the pusher must be a current member of the repo's
+/// bound channel (the same gate as clone/fetch, [`authorize_git_read`]);
+/// membership in that channel is checked again after the pointer read,
+/// before packs are downloaded. The pre-receive hook installed into the
+/// hydrated tempdir then calls back to the internal policy endpoint for
+/// ref-level authorization (channel role + protection rules from
+/// kind:30617).
 ///
 /// **Push flow (spec §Push steps 1–8):**
-/// 1. Validate ids; acquire global git permit (bounds concurrent
-///    subprocesses; **no per-repo lock** — writer serialization is the
-///    pointer CAS, per spec).
-/// 2. `hydrate_for_write` → `(HydratedRepo, ParentState)`. The
+/// 1. Validate ids; authorize channel membership; acquire global git
+///    permit (bounds concurrent subprocesses; **no per-repo lock** —
+///    writer serialization is the pointer CAS, per spec).
+/// 2. `load_write_parent` → `ParentState`, re-check membership, then
+///    `materialize_write_parent` → `HydratedRepo`. The
 ///    `ParentState` is the *same* observed pointer state the workspace
 ///    was hydrated from; it's the CAS predicate at step 7 below, which
 ///    is what makes `Inv_RefDerivedFromParent` structural rather than a
@@ -1098,6 +1139,19 @@ pub async fn receive_pack(
     body: Body,
 ) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
+
+    // Channel-membership gate before a git worker, scratch disk, or any
+    // object-storage read is spent. The pre-receive hook remains the
+    // ref-level policy check (role + branch protection).
+    let channel_id = authorize_repo_channel(
+        &state.db,
+        auth.tenant.community(),
+        &auth.pubkey,
+        &params.owner,
+        repo_name,
+    )
+    .await?;
+
     let body = decode_git_request_body(&headers, body, state.config.git_max_pack_bytes);
     let pusher_hex = hex::encode(auth.pubkey.to_bytes());
     let _permit = acquire_git_permit(&state, "receive_pack")?;
@@ -1117,14 +1171,29 @@ pub async fn receive_pack(
     // dependency. (Eva's call, on record in #proj-git-on-s3 with the
     // ParentState seam review.)
 
-    // Hydrate parent state + workspace in one round-trip. ParentState
-    // travels with the workspace into finalize_push so the CAS predicates
-    // on the same pointer ETag the workspace was hydrated from.
-    let (repo, parent_state) = hydrate_for_write(
+    // Load parent state, then materialize the workspace from that exact
+    // state. ParentState travels with the workspace into finalize_push so
+    // the CAS predicates on the same pointer ETag the workspace was
+    // hydrated from.
+    let parent_state =
+        load_write_parent(&state.git_store, &auth.tenant, &params.owner, &params.repo)
+            .await
+            .map_err(|e| hydrate_error_to_response(&params.owner, &params.repo, e))?;
+
+    // The pointer read can be slow; membership in the channel authorized
+    // above must still hold before pack bytes are downloaded.
+    authorize_channel_member(
+        &state.db,
+        auth.tenant.community(),
+        channel_id,
+        &auth.pubkey,
+        repo_name,
+    )
+    .await?;
+
+    let repo = materialize_write_parent(
         &state.git_store,
-        &auth.tenant,
-        &params.owner,
-        &params.repo,
+        &parent_state,
         HydrationOptions {
             pack_cache: &state.git_pack_cache,
             scratch_dir: &state.config.git_repo_path,
