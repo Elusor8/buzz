@@ -1519,8 +1519,9 @@ pub fn run() -> Result<()> {
 
 #[tokio::main]
 async fn tokio_main() -> Result<()> {
-    // Install the ring crypto provider for rustls (required for wss:// connections).
-    rustls::crypto::ring::default_provider()
+    // Install the aws-lc-rs crypto provider for rustls (required for wss:// connections
+    // and shared by the reqwest clients); it offers hybrid post-quantum key exchange.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
     if is_subcommand("models") {
