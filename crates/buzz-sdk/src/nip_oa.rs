@@ -180,6 +180,68 @@ pub fn verify_auth_tag(
     auth_tag_json: &str,
     agent_pubkey: &PublicKey,
 ) -> Result<PublicKey, SdkError> {
+    verify_auth_tag_conditions(auth_tag_json, agent_pubkey).map(|(owner, _)| owner)
+}
+
+/// Verify a NIP-OA `auth` tag and require every `created_at` clause in its
+/// conditions to hold for an event created at `event_created_at`.
+///
+/// `created_at<T` requires `event_created_at < T` and `created_at>T` requires
+/// `event_created_at > T` (both strict). `kind=` clauses are not evaluated:
+/// they restrict which event kinds the attestation covers, not whether the
+/// attestation is currently in force.
+///
+/// Use this wherever the attestation admits the agent (for example relay
+/// login), passing the `created_at` of the signed authentication event.
+///
+/// # Errors
+///
+/// Everything [`verify_auth_tag`] rejects, plus [`SdkError::InvalidInput`]
+/// when a `created_at` clause is not satisfied.
+pub fn verify_auth_tag_at(
+    auth_tag_json: &str,
+    agent_pubkey: &PublicKey,
+    event_created_at: u64,
+) -> Result<PublicKey, SdkError> {
+    let (owner_pubkey, conditions) = verify_auth_tag_conditions(auth_tag_json, agent_pubkey)?;
+    check_created_at_clauses(&conditions, event_created_at)?;
+    Ok(owner_pubkey)
+}
+
+/// Evaluate the `created_at` clauses of an already-validated conditions string.
+fn check_created_at_clauses(conditions: &str, event_created_at: u64) -> Result<(), SdkError> {
+    if conditions.is_empty() {
+        return Ok(());
+    }
+    for clause in conditions.split('&') {
+        let (bound, satisfied) = if let Some(value) = clause.strip_prefix("created_at<") {
+            let bound = parse_bound(value)?;
+            (bound, event_created_at < bound)
+        } else if let Some(value) = clause.strip_prefix("created_at>") {
+            let bound = parse_bound(value)?;
+            (bound, event_created_at > bound)
+        } else {
+            continue;
+        };
+        if !satisfied {
+            return Err(SdkError::InvalidInput(format!(
+                "attestation condition {clause:?} not satisfied by created_at {event_created_at} (bound {bound})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_bound(value: &str) -> Result<u64, SdkError> {
+    value
+        .parse()
+        .map_err(|e| SdkError::InvalidInput(format!("invalid created_at bound {value:?}: {e}")))
+}
+
+fn verify_auth_tag_conditions(
+    auth_tag_json: &str,
+    agent_pubkey: &PublicKey,
+) -> Result<(PublicKey, String), SdkError> {
     let arr = parse_json_array(auth_tag_json)?;
 
     if arr.len() != 4 {
@@ -232,7 +294,7 @@ pub fn verify_auth_tag(
         .verify_schnorr(&sig, &message, &xonly)
         .map_err(|e| SdkError::InvalidInput(format!("signature verification failed: {e}")))?;
 
-    Ok(owner_pubkey)
+    Ok((owner_pubkey, conditions.to_owned()))
 }
 
 /// Parse a NIP-OA `auth` tag JSON string into a [`Tag`] without verifying the
@@ -591,5 +653,46 @@ mod tests {
         let bad =
             serde_json::json!(["auth", OWNER_PUBKEY_HEX, "kind=1&", "a".repeat(128)]).to_string();
         assert!(parse_auth_tag(&bad).is_err());
+    }
+
+    #[test]
+    fn test_verify_at_enforces_created_at_bounds() {
+        let owner_keys = Keys::generate();
+        let agent_pubkey = Keys::generate().public_key();
+        let tag = |conditions: &str| {
+            compute_auth_tag(&owner_keys, &agent_pubkey, conditions).expect("compute_auth_tag")
+        };
+
+        let window = tag("kind=1&created_at>100&created_at<200");
+        assert_eq!(
+            verify_auth_tag_at(&window, &agent_pubkey, 150).expect("inside window"),
+            owner_keys.public_key()
+        );
+        for outside in [50, 100, 200, 250] {
+            assert!(
+                verify_auth_tag_at(&window, &agent_pubkey, outside).is_err(),
+                "created_at {outside} must fail the window"
+            );
+        }
+        // The plain signature check does not look at time bounds.
+        assert!(verify_auth_tag(&window, &agent_pubkey).is_ok());
+    }
+
+    #[test]
+    fn test_verify_at_ignores_kind_clauses() {
+        let owner_keys = Keys::generate();
+        let agent_pubkey = Keys::generate().public_key();
+        for conditions in ["", "kind=1", "kind=1&kind=9"] {
+            let tag_json =
+                compute_auth_tag(&owner_keys, &agent_pubkey, conditions).expect("compute_auth_tag");
+            assert!(verify_auth_tag_at(&tag_json, &agent_pubkey, u64::MAX).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_verify_at_still_checks_signature() {
+        let agent_pubkey = Keys::generate().public_key();
+        let forged = serde_json::json!(["auth", OWNER_PUBKEY_HEX, "", "a".repeat(128)]).to_string();
+        assert!(verify_auth_tag_at(&forged, &agent_pubkey, 0).is_err());
     }
 }
