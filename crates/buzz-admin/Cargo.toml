@@ -35,3 +35,11 @@ tracing = { workspace = true }
 sqlx = { workspace = true }
 url = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+# The integration test speaks TLS 1.3 as a peer that accepts both classical
+# groups and hybrid post-quantum groups. aws-lc-rs is the provider that can
+# complete a hybrid handshake; the admin binary under test still installs
+# whatever provider its own startup selects.
+nostr = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
