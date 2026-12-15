@@ -10,16 +10,23 @@ Required configuration:
 
 ```text
 BUZZ_ADMIN_HOST=admin.example.com
+BUZZ_ADMIN_TOKEN=<operator credential, at least 32 characters>
 BUZZ_ADMIN_WEB_DIR=/srv/buzz/admin-web
 ```
 
-The relay requires the configured admin host and matching browser origin.
-Requests and responses are bounded and uncached. The deployment routes admin
-traffic through the private ingress.
+Every `/api/admin/v1/*` request must carry `Authorization: Bearer
+$BUZZ_ADMIN_TOKEN`. The relay refuses admin API requests with `401` when the
+credential is missing, wrong, or not configured. The `Host` and browser
+`Origin` checks only route traffic: anyone who can reach the relay port can set
+`Host`, so they never authenticate a caller. Requests and responses are bounded
+and uncached.
 
-When the UI runs in a separate pod, proxy `/api/admin/v1/*` to the relay while
-preserving the admin `Host` header. A `NetworkPolicy` grants the admin pod access
-to that relay path.
+The private admin ingress (or the proxy in front of the UI) injects the
+`Authorization` header after admitting the operator, so the browser never holds
+the credential. When the UI runs in a separate pod, proxy `/api/admin/v1/*` to
+the relay while preserving the admin `Host` header and adding the credential. A
+`NetworkPolicy` grants the admin pod access to that relay path. Store
+`BUZZ_ADMIN_TOKEN` in a secret and rotate it like any other operator credential.
 
 Read routes:
 
@@ -44,8 +51,8 @@ route:
 
 - `GET /api/admin/v1/feedback/:id/attachments/:sha256`
 
-The route uses the same private-ingress, exact admin `Host`, and same-origin
-boundary as the JSON API. It is not a generic media endpoint. The relay loads
+The route uses the same operator credential, exact admin `Host`, and
+same-origin checks as the JSON API. It is not a generic media endpoint. The relay loads
 the feedback row, derives its community from server-owned provenance, verifies
 that host resolution still maps to the row's `community_id`, and requires the
 requested SHA-256 to match both the `x` field and source-community `/media/` URL
@@ -62,8 +69,8 @@ content retains attachment disposition. Successful reads produce a structured
 trace containing feedback ID, community ID, and attachment hash, but no feedback
 body or attachment URL.
 
-The human trust boundary remains the private admin ingress. VPN/source-IP
-admission is not per-operator identity. Anyone admitted to the dashboard can
+The relay authenticates the deployment's shared operator credential, not an
+individual person. VPN/source-IP admission is not per-operator identity. Anyone admitted to the dashboard can
 read attachments for feedback records they can access. Per-person attribution
 or revocation requires authenticated operator identity at ingress/application
 level; this endpoint deliberately does not claim to provide it.

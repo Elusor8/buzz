@@ -332,6 +332,10 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_state() -> Arc<crate::state::AppState> {
+        test_state_with_token(Some(OPERATOR_TOKEN)).await
+    }
+
+    async fn test_state_with_token(token: Option<&str>) -> Arc<crate::state::AppState> {
         let mut config = crate::config::Config::from_env().expect("default config loads");
         config.require_relay_membership = false;
         config.redis_url = "redis://127.0.0.1:1".to_string();
@@ -339,6 +343,7 @@ mod tests {
             host: "admin.example".to_string(),
             web_dir: None,
         });
+        config.admin_token = token.map(str::to_string);
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
         let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
@@ -372,6 +377,65 @@ mod tests {
         Arc::new(state)
     }
 
+    const OPERATOR_TOKEN: &str = "placeholder-operator-token-0123456789abcdef";
+
+    fn operator_bearer() -> String {
+        format!("Bearer {OPERATOR_TOKEN}")
+    }
+
+    #[tokio::test]
+    async fn admin_routes_require_operator_credential_before_database_access() {
+        let state = test_state().await;
+        for uri in [
+            "/reports".to_string(),
+            format!("/reports/{}", Uuid::nil()),
+            "/feedback".to_string(),
+            format!("/feedback/{}", Uuid::nil()),
+            format!("/feedback/{}/attachments/{HASH}", Uuid::nil()),
+        ] {
+            for authorization in [None, Some("Bearer placeholder-not-the-operator-token")] {
+                let mut request = Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "admin.example")
+                    .header(header::ORIGIN, "https://admin.example");
+                if let Some(authorization) = authorization {
+                    request = request.header(header::AUTHORIZATION, authorization);
+                }
+                let response = router(state.clone())
+                    .oneshot(request.body(Body::empty()).expect("request"))
+                    .await
+                    .expect("response");
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "{uri} {authorization:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_routes_refuse_requests_when_no_operator_credential_is_configured() {
+        let state = test_state_with_token(None).await;
+        for authorization in [
+            "Bearer ",
+            "Bearer placeholder-operator-token-0123456789abcdef",
+        ] {
+            let response = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/reports")
+                        .header(header::HOST, "admin.example")
+                        .header(header::AUTHORIZATION, authorization)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        }
+    }
+
     const HASH: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     #[tokio::test]
@@ -396,6 +460,7 @@ mod tests {
                 Request::builder()
                     .uri(format!("/reports/{}", Uuid::nil()))
                     .header(header::HOST, "admin.example")
+                    .header(header::AUTHORIZATION, operator_bearer())
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -426,6 +491,7 @@ mod tests {
                 Request::builder()
                     .uri(format!("/feedback/{}/attachments/{HASH}", Uuid::nil()))
                     .header(header::HOST, "admin.example")
+                    .header(header::AUTHORIZATION, operator_bearer())
                     .body(Body::empty())
                     .expect("request"),
             )

@@ -34,6 +34,14 @@ impl ApiError {
         }
     }
 
+    pub fn unauthorized() -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code: "unauthorized",
+            message: "operator credential is required",
+        }
+    }
+
     pub fn forbidden() -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
