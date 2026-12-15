@@ -59,6 +59,10 @@ async fn enforce_http_admission(
 ///
 /// Returns the authenticated public key and an event ID for replay detection.
 /// For X-Pubkey dev mode, the event ID is a zero hash (no replay concern).
+///
+/// When `body` is `Some`, the NIP-98 event must carry a `payload` tag whose
+/// SHA-256 matches the body; otherwise a header signed for the URL could be
+/// replayed with an attacker-chosen body.
 pub(crate) fn verify_bridge_auth(
     headers: &HeaderMap,
     method: &str,
@@ -66,7 +70,14 @@ pub(crate) fn verify_bridge_auth(
     body: Option<&[u8]>,
     require_auth_token: bool,
 ) -> Result<(nostr::PublicKey, [u8; 32]), (StatusCode, Json<Value>)> {
-    verify_bridge_auth_with_options(headers, method, url, body, require_auth_token, false)
+    verify_bridge_auth_with_options(
+        headers,
+        method,
+        url,
+        body,
+        require_auth_token,
+        body.is_some(),
+    )
 }
 
 pub(crate) fn verify_bridge_auth_with_options(
@@ -96,11 +107,14 @@ pub(crate) fn verify_bridge_auth_with_options(
             .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "invalid NIP-98 event JSON"))?;
         let event_id_bytes = event.id.to_bytes();
 
+        // `verify_nip98_event` only compares the first payload tag's value, so a
+        // valueless tag must not satisfy the requirement.
         if require_payload
-            && !event
+            && event
                 .tags
-                .iter()
-                .any(|tag| tag.kind() == nostr::TagKind::Payload)
+                .find(nostr::TagKind::Payload)
+                .and_then(|tag| tag.content())
+                .is_none()
         {
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
@@ -2433,10 +2447,37 @@ mod tests {
     /// `buzz_auth::nip98::tests::make_nip98_event` so the bridge tests don't
     /// reach into buzz-auth's test scope.
     fn build_nip98_event_json(keys: &Keys, url: &str, method: &str) -> String {
-        let tags = vec![
+        build_nip98_event_json_with_tags(keys, url, method, Vec::new())
+    }
+
+    /// Like [`build_nip98_event_json`], with a `payload` tag committing to `body`.
+    fn build_nip98_event_json_for_body(
+        keys: &Keys,
+        url: &str,
+        method: &str,
+        body: &[u8],
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(body));
+        build_nip98_event_json_with_tags(
+            keys,
+            url,
+            method,
+            vec![Tag::parse(["payload", hash.as_str()]).expect("payload tag")],
+        )
+    }
+
+    fn build_nip98_event_json_with_tags(
+        keys: &Keys,
+        url: &str,
+        method: &str,
+        extra_tags: Vec<Tag>,
+    ) -> String {
+        let mut tags = vec![
             Tag::parse(["u", url]).expect("u tag"),
             Tag::parse(["method", method]).expect("method tag"),
         ];
+        tags.extend(extra_tags);
         let event = EventBuilder::new(Kind::HttpAuth, "")
             .tags(tags)
             .sign_with_keys(keys)
@@ -2477,7 +2518,7 @@ mod tests {
         // Client signs an event for community A's host, then presents it at a
         // request whose `Host` header resolved to community B.
         let signed_url = "https://host-a.example/events";
-        let event_json = build_nip98_event_json(&keys, signed_url, "POST");
+        let event_json = build_nip98_event_json_for_body(&keys, signed_url, "POST", b"");
         let headers = nip98_auth_headers(&event_json);
 
         let config_relay_url = "wss://host-a.example"; // doesn't matter — only used for scheme.
@@ -2533,6 +2574,65 @@ mod tests {
         );
     }
 
+    /// `POST /events`, `/query`, and `/count` go through `verify_bridge_auth`
+    /// with `Some(body)`. A header that does not commit to the body must not
+    /// authorize whatever body the presenter attaches.
+    #[test]
+    fn verify_bridge_auth_requires_payload_binding_for_body_bearing_routes() {
+        let keys = Keys::generate();
+        let url = "https://host-a.example/query";
+        let body: &[u8] = br##"[{"kinds":[9],"#h":["private-channel"]}]"##;
+
+        let unbound = nip98_auth_headers(&build_nip98_event_json(&keys, url, "POST"));
+        let (status, err) = verify_bridge_auth(&unbound, "POST", url, Some(body), true)
+            .expect_err("header without a payload tag must not authorize a body");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            err.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .contains("missing payload tag"),
+            "got body = {err:?}"
+        );
+
+        let valueless = nip98_auth_headers(&build_nip98_event_json_with_tags(
+            &keys,
+            url,
+            "POST",
+            vec![Tag::parse(["payload"]).expect("valueless payload tag")],
+        ));
+        let (status, _) = verify_bridge_auth(&valueless, "POST", url, Some(body), true)
+            .expect_err("a payload tag without a hash must not count as a binding");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let other = nip98_auth_headers(&build_nip98_event_json_for_body(
+            &keys,
+            url,
+            "POST",
+            br#"[{"kinds":[1]}]"#,
+        ));
+        let (status, _) = verify_bridge_auth(&other, "POST", url, Some(body), true)
+            .expect_err("a payload hash for a different body must be rejected");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let bound = nip98_auth_headers(&build_nip98_event_json_for_body(&keys, url, "POST", body));
+        let (pubkey, _) = verify_bridge_auth(&bound, "POST", url, Some(body), true)
+            .expect("header committing to the exact body must verify");
+        assert_eq!(pubkey, keys.public_key());
+    }
+
+    /// Body-less routes (moderation/audit GETs) keep working without a
+    /// payload tag.
+    #[test]
+    fn verify_bridge_auth_does_not_require_payload_without_body() {
+        let keys = Keys::generate();
+        let url = "https://host-a.example/moderation/restricted";
+        let headers = nip98_auth_headers(&build_nip98_event_json(&keys, url, "GET"));
+        let (pubkey, _) = verify_bridge_auth(&headers, "GET", url, None, true)
+            .expect("body-less request must verify without a payload tag");
+        assert_eq!(pubkey, keys.public_key());
+    }
+
     /// Positive control for the cross-host test: a NIP-98 event signed for
     /// host A MUST be accepted at a request whose tenant resolved to host A.
     /// Without this, the cross-host test could be passing vacuously (e.g. if
@@ -2541,7 +2641,7 @@ mod tests {
     fn verify_bridge_auth_accepts_nip98_event_signed_for_matching_host() {
         let keys = Keys::generate();
         let signed_url = "https://host-a.example/events";
-        let event_json = build_nip98_event_json(&keys, signed_url, "POST");
+        let event_json = build_nip98_event_json_for_body(&keys, signed_url, "POST", b"");
         let headers = nip98_auth_headers(&event_json);
 
         // Configured relay URL deliberately differs in host from the request's
