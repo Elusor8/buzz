@@ -5,12 +5,18 @@ pub fn assert_installed_provider(install: impl FnOnce()) {
     // Rustls defaults are process-wide and cannot be reset between unit tests.
     const CHILD: &str = "BUZZ_PROVIDER_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("prefers_hybrid_key_exchange")
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["prefers_hybrid_key_exchange", "--color", "never"])
             .env(CHILD, "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        // libtest exits successfully even when the filter matches nothing.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "expected one passing provider test in child:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
     }
 

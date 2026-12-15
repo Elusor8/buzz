@@ -75,6 +75,21 @@ ensure_infra() {
 
 # ---- Unit tests (no infra needed) -------------------------------------------
 
+run_provider_test() {
+  local test_name="$1" output
+  shift
+  # cargo test exits zero even when the named test is missing or ignored.
+  if ! output=$(cargo test "$@" -- --exact "$test_name" --color never); then
+    printf '%s\n' "$output" >&2
+    return 1
+  fi
+  printf '%s\n' "$output"
+  if ! grep -Fxq "test $test_name ... ok" <<< "$output"; then
+    error "Expected a passing test named $test_name"
+    return 1
+  fi
+}
+
 run_unit_tests() {
   section "Unit Tests (no infra required)"
 
@@ -93,15 +108,15 @@ run_unit_tests() {
   # CLI and Kubernetes already run their provider tests in their full suites.
   # Keep the remaining targets separate, matching the nextest path in Justfile.
   run_test_step "acp TLS provider" \
-    cargo test -p buzz-acp --lib acp_prefers_hybrid_key_exchange
+    run_provider_test acp_prefers_hybrid_key_exchange -p buzz-acp --lib
   run_test_step "dev_mcp TLS provider" \
-    cargo test -p buzz-dev-mcp --lib dev_mcp_prefers_hybrid_key_exchange
+    run_provider_test dev_mcp_prefers_hybrid_key_exchange -p buzz-dev-mcp --lib
   run_test_step "admin TLS provider" \
-    cargo test -p buzz-admin --bin buzz-admin admin_prefers_hybrid_key_exchange
+    run_provider_test admin_prefers_hybrid_key_exchange -p buzz-admin --bin buzz-admin
   run_test_step "relay TLS provider" \
-    cargo test -p buzz-relay --bin buzz-relay relay_prefers_hybrid_key_exchange
+    run_provider_test relay_prefers_hybrid_key_exchange -p buzz-relay --bin buzz-relay
   run_test_step "mention TLS provider" \
-    cargo test -p buzz-test-client --bin mention mention_prefers_hybrid_key_exchange
+    run_provider_test mention_prefers_hybrid_key_exchange -p buzz-test-client --bin mention
 
   # buzz-db migrator/lint unit tests (no infra): guard the embedded-migrator
   # invariant (exactly the consolidated 0001; cutover/backfill stays an operator
