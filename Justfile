@@ -299,11 +299,11 @@ test-unit:
         cargo nextest run -p buzz-voice --lib
         cargo nextest run -p buzz-cli
         # Build separately so Cargo feature unification cannot mask a provider mismatch.
-        cargo nextest run -p buzz-acp --lib acp_prefers_hybrid_key_exchange
-        cargo nextest run -p buzz-dev-mcp --lib dev_mcp_prefers_hybrid_key_exchange
-        cargo nextest run -p buzz-admin --bin buzz-admin admin_prefers_hybrid_key_exchange
-        cargo nextest run -p buzz-relay --bin buzz-relay relay_prefers_hybrid_key_exchange
-        cargo nextest run -p buzz-test-client --bin mention mention_prefers_hybrid_key_exchange
+        cargo nextest run -p buzz-acp --lib -E 'test(=acp_prefers_hybrid_key_exchange)'
+        cargo nextest run -p buzz-dev-mcp --lib -E 'test(=dev_mcp_prefers_hybrid_key_exchange)'
+        cargo nextest run -p buzz-admin --bin buzz-admin -E 'test(=admin_prefers_hybrid_key_exchange)'
+        cargo nextest run -p buzz-relay --bin buzz-relay -E 'test(=relay_prefers_hybrid_key_exchange)'
+        cargo nextest run -p buzz-test-client --bin mention -E 'test(=mention_prefers_hybrid_key_exchange)'
         # buzz-db migrator/lint tests: pure SQL-parsing unit tests (no infra).
         # They guard the embedded-migrator invariant (exactly the consolidated
         # 0001; cutover/backfill stays an operator script, not startup state)

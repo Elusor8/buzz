@@ -95,7 +95,10 @@ mod relay_tls;
 
 #[test]
 fn relay_prefers_hybrid_key_exchange() {
-    relay_tls::assert_installed_provider(install_relay_tls_provider);
+    relay_tls::assert_installed_provider(
+        "relay_prefers_hybrid_key_exchange",
+        install_relay_tls_provider,
+    );
 }
 
 #[tokio::main]

@@ -1,4 +1,4 @@
-pub fn assert_installed_provider(install: impl FnOnce()) {
+pub fn assert_installed_provider(test_name: &str, install: impl FnOnce()) {
     use rustls::crypto::CryptoProvider;
     use rustls::NamedGroup::{X25519, X25519MLKEM768};
 
@@ -6,15 +6,16 @@ pub fn assert_installed_provider(install: impl FnOnce()) {
     const CHILD: &str = "BUZZ_PROVIDER_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["prefers_hybrid_key_exchange", "--color", "never"])
+            .args(["--exact", test_name, "--color", "never"])
             .env(CHILD, "1")
             .output()
             .unwrap();
         // libtest exits successfully even when the filter matches nothing.
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected = format!("test {test_name} ... ok");
         assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-            "expected one passing provider test in child:\n{stdout}\n{}",
+            output.status.success() && stdout.lines().any(|line| line == expected),
+            "expected passing provider test {test_name} in child:\n{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         return;

@@ -170,7 +170,10 @@ mod relay_tls;
 
 #[test]
 fn dev_mcp_prefers_hybrid_key_exchange() {
-    relay_tls::assert_installed_provider(install_relay_tls_provider);
+    relay_tls::assert_installed_provider(
+        "dev_mcp_prefers_hybrid_key_exchange",
+        install_relay_tls_provider,
+    );
 }
 
 async fn async_main(cmd: String) -> Result<(), Box<dyn std::error::Error>> {
