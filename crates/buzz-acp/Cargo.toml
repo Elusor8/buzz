@@ -32,7 +32,7 @@ tokio-tungstenite = { workspace = true }
 
 # Codec (bounded line reads)
 tokio-util = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 futures-util = { workspace = true }
 
 # HTTP (channel discovery REST API)

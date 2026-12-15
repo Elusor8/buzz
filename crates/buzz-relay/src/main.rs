@@ -85,11 +85,13 @@ const USAGE_METRICS_LOCK_KEY: i64 = 0x4255_5A5A_4D45_5452;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Install the ring CryptoProvider for rustls. Required before any rustls
+    // Install the aws-lc-rs CryptoProvider for rustls. Required before any rustls
     // TLS connection (rediss:// to ElastiCache, wss://, S3 over TLS): both
     // aws-lc-rs and ring are compiled in transitively, so rustls can't
     // auto-select a provider and would panic at first use without this.
-    rustls::crypto::ring::default_provider()
+    // Must stay aws-lc-rs: ring offers only classical key exchange, while
+    // aws-lc-rs offers the X25519MLKEM768 post-quantum hybrid.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
 
