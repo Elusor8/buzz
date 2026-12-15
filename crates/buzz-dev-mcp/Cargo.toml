@@ -31,8 +31,9 @@ ignore = "0.4.25"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # wss:// tool calls use rustls via tokio-tungstenite/reqwest. The workspace
-# pulls both ring and aws-lc-rs transitively, so install ring explicitly.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# pulls both ring and aws-lc-rs transitively, so install aws-lc-rs explicitly
+# (it offers the X25519MLKEM768 post-quantum hybrid group; ring does not).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 # view_image tool: HTTP fetch (workspace reqwest is already used by buzz-cli;
 # adding it here is essentially free), base64 encoding, and decode/resize.
 reqwest = { workspace = true }

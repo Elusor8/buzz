@@ -162,8 +162,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn async_main(cmd: String) -> Result<(), Box<dyn std::error::Error>> {
     // HTTPS clients invoked through this MCP process need a Rustls provider;
-    // repeated installation is harmless.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // repeated installation is harmless. Must match buzz-cli's provider (aws-lc-rs,
+    // for post-quantum key exchange) because this install wins when delegating.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // buzz CLI needs tokio (async HTTP client).
     if cmd == "buzz" {
