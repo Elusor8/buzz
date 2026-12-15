@@ -7,6 +7,7 @@ import {
   sortEvents,
   type RelaySubscriptionFilter,
 } from "@/shared/api/relayClientShared";
+import { isAuthenticRelayEvent } from "@/shared/api/relayEventVerification";
 import { closeWebSocket } from "@/shared/api/relayWebSocketClose";
 import {
   AUTH_TIMEOUT_MS,
@@ -236,7 +237,10 @@ export class ReadOnlyRelayClient {
       return;
     }
     if (type === "EVENT" && typeof rest[0] === "string" && rest[1]) {
-      this.histories.get(rest[0])?.events.push(rest[1] as RelayEvent);
+      const pending = this.histories.get(rest[0]);
+      if (pending && isAuthenticRelayEvent(rest[1])) {
+        pending.events.push(rest[1]);
+      }
       return;
     }
     if (

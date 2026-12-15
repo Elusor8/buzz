@@ -32,6 +32,7 @@ import {
   handleSubscriptionEose,
   prepareSubscriptionEvent,
 } from "@/shared/api/relayClosedRecovery";
+import { isAuthenticRelayEvent } from "@/shared/api/relayEventVerification";
 import { replayLiveSubscriptions } from "@/shared/api/relayReconnectReplay";
 import {
   activateRateLimit,
@@ -790,7 +791,7 @@ export class RelayClient {
       return;
     }
     if (type === "EVENT" && typeof rest[0] === "string" && rest[1]) {
-      this.handleEvent(rest[0], rest[1] as RelayEvent);
+      this.handleEvent(rest[0], rest[1]);
       return;
     }
 
@@ -853,9 +854,9 @@ export class RelayClient {
     await this.sendRaw(["AUTH", event]);
   }
 
-  private handleEvent(subId: string, event: RelayEvent) {
+  private handleEvent(subId: string, event: unknown) {
     const subscription = this.subscriptions.get(subId);
-    if (!subscription) {
+    if (!subscription || !isAuthenticRelayEvent(event)) {
       return;
     }
 
