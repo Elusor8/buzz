@@ -12,6 +12,7 @@ import {
 
 import { relayClient } from "@/shared/api/relayClient";
 import { activateRateLimit } from "@/shared/api/relayRateLimitGate";
+import { disableRelayEventVerificationForMockRelay } from "@/shared/api/relayEventVerification";
 import { resolveAgentParallelism } from "@/features/agents/lib/agentParallelism";
 import type { ConnectionState } from "@/shared/api/relayClientShared";
 import type { ChannelTemplate, RelayEvent } from "@/shared/api/types";
@@ -10039,6 +10040,7 @@ export function maybeInstallE2eTauriMocks() {
     return;
   }
 
+  disableRelayEventVerificationForMockRelay();
   mockClosedChannelLiveSubscription = false;
   mockWebsocketUnavailable = false;
   mockAuthResponses.length = 0;
