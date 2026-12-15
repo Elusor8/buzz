@@ -211,12 +211,38 @@ pub async fn hydrate_for_write(
     repo: &str,
     options: HydrationOptions<'_>,
 ) -> Result<(HydratedRepo, ParentState), HydrateError> {
-    match load_pointer(store, ctx, owner, repo).await? {
-        Some((etag, digest, manifest)) => {
-            let repo = materialize_manifest(store, &manifest, options).await?;
-            let parent = ParentState::from_loaded(etag, digest, manifest);
-            Ok((repo, parent))
-        }
+    let parent = load_write_parent(store, ctx, owner, repo).await?;
+    let repo = materialize_write_parent(store, &parent, options).await?;
+    Ok((repo, parent))
+}
+
+/// First half of [`hydrate_for_write`]: read the pointer and the verified
+/// manifest it names, without fetching any pack.
+///
+/// Returns [`ParentState::fresh`] when the pointer is absent (first push).
+/// Callers that must re-check authorization before pack bytes are spent
+/// do so between this and [`materialize_write_parent`].
+pub async fn load_write_parent(
+    store: &GitStore,
+    ctx: &TenantContext,
+    owner: &str,
+    repo: &str,
+) -> Result<ParentState, HydrateError> {
+    Ok(match load_pointer(store, ctx, owner, repo).await? {
+        Some((etag, digest, manifest)) => ParentState::from_loaded(etag, digest, manifest),
+        None => ParentState::fresh(),
+    })
+}
+
+/// Second half of [`hydrate_for_write`]: materialize the workspace for the
+/// exact `ParentState` returned by [`load_write_parent`].
+pub async fn materialize_write_parent(
+    store: &GitStore,
+    parent: &ParentState,
+    options: HydrationOptions<'_>,
+) -> Result<HydratedRepo, HydrateError> {
+    match parent.parent_digest {
+        Some(_) => materialize_manifest(store, &parent.parent, options).await,
         None => {
             // First push: empty bare repo. No packs to fetch, no refs to
             // install. `receive-pack` will accept whatever the client
@@ -226,15 +252,12 @@ pub async fn hydrate_for_write(
             })?;
             let path = tempdir.path().to_path_buf();
             init_bare_repo(&path).await?;
-            Ok((
-                HydratedRepo {
-                    _tempdir: tempdir,
-                    path,
-                    hydrated_bytes: 0,
-                    hydrated_packs: 0,
-                },
-                ParentState::fresh(),
-            ))
+            Ok(HydratedRepo {
+                _tempdir: tempdir,
+                path,
+                hydrated_bytes: 0,
+                hydrated_packs: 0,
+            })
         }
     }
 }
