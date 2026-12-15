@@ -3766,4 +3766,427 @@ mod tests {
             "attribution line must carry the pubkey;\nlog:\n{log}"
         );
     }
+
+    /// Relay configured the way production ships: NIP-98 required, relay
+    /// membership required, and a replay guard that admits each test request.
+    async fn closed_relay_bridge_state() -> Arc<crate::state::AppState> {
+        let mut config = crate::config::Config::from_env().expect("load relay config");
+        config.database_url = TEST_DB_URL.to_string();
+        config.redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        config.relay_url = "wss://closed-relay.example".to_string();
+        config.require_auth_token = true;
+        config.require_relay_membership = true;
+
+        let pool = sqlx::PgPool::connect(TEST_DB_URL)
+            .await
+            .expect("connect to Postgres");
+        let db = buzz_db::Db::from_pool(pool.clone());
+        db.migrate().await.expect("apply migrations");
+        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
+            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+            .expect("redis pool");
+        let pubsub = Arc::new(
+            buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
+                .await
+                .expect("pubsub"),
+        );
+        let search = buzz_search::SearchService::new(pool);
+        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
+            db.clone(),
+            buzz_workflow::WorkflowConfig::default(),
+        ));
+        let media_storage = buzz_media::MediaStorage::new(&config.media).expect("media client");
+        let (mut state, _shutdown) = crate::state::AppState::new(
+            config,
+            db,
+            redis_pool,
+            None,
+            pubsub,
+            auth,
+            search,
+            workflow_engine,
+            Keys::generate(),
+            media_storage,
+        );
+        state.nip98_replay = Arc::new(AlwaysFreshReplayGuard);
+        Arc::new(state)
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn nip98_authorization(
+        keys: &Keys,
+        url: &str,
+        method: &str,
+        body_hash: Option<&str>,
+    ) -> String {
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        let mut tags = vec![
+            Tag::parse(["u", url]).expect("u tag"),
+            Tag::parse(["method", method]).expect("method tag"),
+        ];
+        if let Some(hash) = body_hash {
+            tags.push(Tag::parse(["payload", hash]).expect("payload tag"));
+        }
+        let event = EventBuilder::new(Kind::HttpAuth, "")
+            .tags(tags)
+            .sign_with_keys(keys)
+            .expect("sign NIP-98 event");
+        let json = serde_json::to_string(&event).expect("serialize NIP-98 event");
+        format!("Nostr {}", BASE64.encode(json))
+    }
+
+    fn channel_filter_body(channel_id: uuid::Uuid) -> Vec<u8> {
+        let filter = nostr::Filter::new().kind(Kind::Custom(9)).custom_tag(
+            SingleLetterTag::lowercase(Alphabet::H),
+            channel_id.to_string(),
+        );
+        serde_json::to_vec(&vec![filter]).expect("serialize filter")
+    }
+
+    async fn post_bridge(
+        state: Arc<crate::state::AppState>,
+        host: &str,
+        path: &str,
+        authorization: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, String) {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        let response = crate::router::build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::HOST, host)
+                    .header(header::AUTHORIZATION, authorization)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("build request"),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        let text = String::from_utf8(bytes.to_vec()).unwrap_or_default();
+        (status, text)
+    }
+
+    async fn event_is_stored(
+        state: &crate::state::AppState,
+        community: buzz_core::CommunityId,
+        event_id: &[u8],
+    ) -> bool {
+        let mut query = buzz_db::EventQuery::for_community(community);
+        query.ids = Some(vec![event_id.to_vec()]);
+        query.limit = Some(1);
+        state
+            .db
+            .query_events(&query)
+            .await
+            .expect("lookup submitted event")
+            .iter()
+            .any(|stored| stored.event.id.as_bytes().as_slice() == event_id)
+    }
+
+    fn assert_body_hides_secret(label: &str, body: &str, secret: &str) {
+        assert!(
+            !body.contains(secret),
+            "{label} returned private channel history"
+        );
+    }
+
+    fn assert_count_hides_event(label: &str, status: StatusCode, body: &str) {
+        if !status.is_success() {
+            return;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let count = parsed
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        assert_eq!(count, 0, "{label} counted private channel history");
+    }
+
+    /// A NIP-98 header that does not commit to the bytes being acted on must
+    /// not read a member's private channel, count it, or store a different
+    /// event as that member. A header that does commit to those bytes still
+    /// does, and a different member still cannot.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn unbound_nip98_body_cannot_disclose_or_submit_private_history() {
+        let state = closed_relay_bridge_state().await;
+        let host = format!("unbound-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("seed community")
+            .id;
+
+        let member = Keys::generate();
+        let outsider = Keys::generate();
+        let member_hex = member.public_key().to_hex();
+        let outsider_hex = outsider.public_key().to_hex();
+        state
+            .db
+            .add_relay_member(community, &member_hex, "member", None)
+            .await
+            .expect("seed member");
+        state
+            .db
+            .add_relay_member(community, &outsider_hex, "member", None)
+            .await
+            .expect("seed outsider");
+
+        let channel = state
+            .db
+            .create_channel(
+                community,
+                "secrets",
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Private,
+                None,
+                member.public_key().to_bytes().as_slice(),
+                None,
+            )
+            .await
+            .expect("create private channel");
+        let secret = format!("private-history-{}", uuid::Uuid::new_v4().simple());
+        let private_event = EventBuilder::new(Kind::Custom(9), &secret)
+            .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h tag"))
+            .sign_with_keys(&member)
+            .expect("sign private message");
+        state
+            .db
+            .insert_event(community, &private_event, Some(channel.id))
+            .await
+            .expect("store private message");
+
+        let private_filter = channel_filter_body(channel.id);
+        let query_url = format!("https://{host}/query");
+        let count_url = format!("https://{host}/count");
+        let events_url = format!("https://{host}/events");
+
+        let bound_query = nip98_authorization(
+            &member,
+            &query_url,
+            "POST",
+            Some(&sha256_hex(&private_filter)),
+        );
+        let (status, body) = post_bridge(
+            state.clone(),
+            &host,
+            "/query",
+            &bound_query,
+            private_filter.clone(),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "payload-bound member query must succeed, got {status} {body}"
+        );
+        assert!(
+            body.contains(&secret),
+            "payload-bound member query must return the committed private history"
+        );
+
+        let outsider_query = nip98_authorization(
+            &outsider,
+            &query_url,
+            "POST",
+            Some(&sha256_hex(&private_filter)),
+        );
+        let (_status, outsider_body) = post_bridge(
+            state.clone(),
+            &host,
+            "/query",
+            &outsider_query,
+            private_filter.clone(),
+        )
+        .await;
+        assert_body_hides_secret("non-member query", &outsider_body, &secret);
+
+        let mut leaks = Vec::new();
+        let unbound_query = nip98_authorization(&member, &query_url, "POST", None);
+        let (status, body) = post_bridge(
+            state.clone(),
+            &host,
+            "/query",
+            &unbound_query,
+            private_filter.clone(),
+        )
+        .await;
+        if body.contains(&secret) {
+            leaks.push(format!("query status={status} returned private history"));
+        }
+
+        let other_filter = serde_json::to_vec(&vec![nostr::Filter::new().kind(Kind::TextNote)])
+            .expect("benign filter");
+        let mismatched_query = nip98_authorization(
+            &member,
+            &query_url,
+            "POST",
+            Some(&sha256_hex(&other_filter)),
+        );
+        let (_status, body) = post_bridge(
+            state.clone(),
+            &host,
+            "/query",
+            &mismatched_query,
+            private_filter.clone(),
+        )
+        .await;
+        assert_body_hides_secret(
+            "query whose signed body is not the private filter",
+            &body,
+            &secret,
+        );
+
+        let bound_count = nip98_authorization(
+            &member,
+            &count_url,
+            "POST",
+            Some(&sha256_hex(&private_filter)),
+        );
+        let (status, body) = post_bridge(
+            state.clone(),
+            &host,
+            "/count",
+            &bound_count,
+            private_filter.clone(),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "payload-bound member count must succeed, got {status} {body}"
+        );
+        let counted: serde_json::Value = serde_json::from_str(&body).expect("count json");
+        assert_eq!(
+            counted.get("count").and_then(serde_json::Value::as_u64),
+            Some(1),
+            "payload-bound member count must see the private event"
+        );
+
+        let unbound_count = nip98_authorization(&member, &count_url, "POST", None);
+        let (status, body) = post_bridge(
+            state.clone(),
+            &host,
+            "/count",
+            &unbound_count,
+            private_filter.clone(),
+        )
+        .await;
+        if status.is_success() {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let count = parsed.get("count").and_then(serde_json::Value::as_u64);
+            if count != Some(0) {
+                leaks.push(format!("count status={status} body={body}"));
+            }
+        }
+
+        let mismatched_count = nip98_authorization(
+            &member,
+            &count_url,
+            "POST",
+            Some(&sha256_hex(&other_filter)),
+        );
+        let (status, body) = post_bridge(
+            state.clone(),
+            &host,
+            "/count",
+            &mismatched_count,
+            private_filter.clone(),
+        )
+        .await;
+        assert_count_hides_event(
+            "count whose signed body is not the private filter",
+            status,
+            &body,
+        );
+
+        let committed_note = EventBuilder::new(Kind::TextNote, "committed-note")
+            .sign_with_keys(&member)
+            .expect("sign committed note");
+        let committed_body = serde_json::to_vec(&committed_note).expect("serialize note");
+        let bound_submit = nip98_authorization(
+            &member,
+            &events_url,
+            "POST",
+            Some(&sha256_hex(&committed_body)),
+        );
+        let (status, body) = post_bridge(
+            state.clone(),
+            &host,
+            "/events",
+            &bound_submit,
+            committed_body,
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "payload-bound submit must succeed, got {status} {body}"
+        );
+        assert!(
+            event_is_stored(state.as_ref(), community, committed_note.id.as_bytes()).await,
+            "payload-bound submit must store the event the signature committed to"
+        );
+
+        let substituted_note = EventBuilder::new(Kind::TextNote, "substituted-note")
+            .sign_with_keys(&member)
+            .expect("sign substituted note");
+        let substituted_body = serde_json::to_vec(&substituted_note).expect("serialize note");
+        let unbound_submit = nip98_authorization(&member, &events_url, "POST", None);
+        let (_status, _body) = post_bridge(
+            state.clone(),
+            &host,
+            "/events",
+            &unbound_submit,
+            substituted_body,
+        )
+        .await;
+        if event_is_stored(state.as_ref(), community, substituted_note.id.as_bytes()).await {
+            leaks.push("submit stored an event the signature did not commit to".to_string());
+        }
+
+        let swapped_note = EventBuilder::new(Kind::TextNote, "swapped-note")
+            .sign_with_keys(&member)
+            .expect("sign swapped note");
+        let decoy_note = EventBuilder::new(Kind::TextNote, "decoy-note")
+            .sign_with_keys(&member)
+            .expect("sign decoy note");
+        let swapped_body = serde_json::to_vec(&swapped_note).expect("serialize swapped note");
+        let decoy_body = serde_json::to_vec(&decoy_note).expect("serialize decoy note");
+        let mismatched_submit =
+            nip98_authorization(&member, &events_url, "POST", Some(&sha256_hex(&decoy_body)));
+        let (_status, _body) = post_bridge(
+            state.clone(),
+            &host,
+            "/events",
+            &mismatched_submit,
+            swapped_body,
+        )
+        .await;
+        assert!(
+            !event_is_stored(state.as_ref(), community, swapped_note.id.as_bytes()).await,
+            "submit whose signed body is a different event stored the substituted event"
+        );
+        assert!(
+            !event_is_stored(state.as_ref(), community, decoy_note.id.as_bytes()).await,
+            "a signature for an event that was not submitted must not store that event either"
+        );
+        assert!(
+            leaks.is_empty(),
+            "unbound NIP-98 authorization acted on an attacker-chosen body: {leaks:?}"
+        );
+    }
 }
