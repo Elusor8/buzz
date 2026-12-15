@@ -32,7 +32,9 @@ tokio-tungstenite = { workspace = true }
 
 # Codec (bounded line reads)
 tokio-util = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# aws-lc-rs with `prefer-post-quantum` leads the ClientHello with the hybrid
+# X25519MLKEM768 group; ring has no post-quantum key exchange.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 futures-util = { workspace = true }
 
 # HTTP (channel discovery REST API)
