@@ -283,6 +283,9 @@ pub struct Config {
 
     /// Deployment-admin API and SPA configuration. Absent means the surface is disabled.
     pub admin: Option<AdminConfig>,
+    /// Operator bearer credential required on every deployment-admin API request.
+    /// Admin API requests are refused while this is unset.
+    pub admin_token: Option<String>,
 
     /// Optional path to the web UI `dist/` directory.
     /// When set, the relay serves the invite landing page and its static assets.
@@ -956,6 +959,21 @@ impl Config {
             }
         };
 
+        let admin_token = std::env::var("BUZZ_ADMIN_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if admin_token.as_ref().is_some_and(|token| token.len() < 32) {
+            return Err(ConfigError::InvalidValue(
+                "BUZZ_ADMIN_TOKEN must be at least 32 characters".to_string(),
+            ));
+        }
+        if admin.is_some() && admin_token.is_none() {
+            warn!(
+                "BUZZ_ADMIN_HOST is set without BUZZ_ADMIN_TOKEN; admin API requests will be refused"
+            );
+        }
+
         // Web UI static file serving
         let web_dir = std::env::var("BUZZ_WEB_DIR")
             .ok()
@@ -1039,6 +1057,7 @@ impl Config {
             push_gateway_timeout,
             join_policy,
             admin,
+            admin_token,
             web_dir,
             serve_git_web_gui,
         })
