@@ -1517,11 +1517,24 @@ pub fn run() -> Result<()> {
     tokio_main()
 }
 
+fn relay_tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+#[cfg(test)]
+#[path = "../../test_support/relay_tls.rs"]
+mod relay_tls;
+
+#[test]
+fn acp_prefers_hybrid_key_exchange() {
+    relay_tls::assert_relay_groups(&relay_tls_provider());
+}
+
 #[tokio::main]
 async fn tokio_main() -> Result<()> {
     // Install the aws-lc-rs crypto provider for rustls (required for wss://
     // connections). Not ring: ring has no hybrid post-quantum key exchange.
-    rustls::crypto::aws_lc_rs::default_provider()
+    relay_tls_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
     if is_subcommand("models") {

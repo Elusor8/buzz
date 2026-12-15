@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
+import { normalizePath, resolveConfig } from "vite";
 import { parse } from "yaml";
+
+test("desktop resolves strict filesystem access scoped to the workspace", async () => {
+  const root = resolve(import.meta.dirname, "../..");
+  const workspace = resolve(root, "..");
+  const { server } = await resolveConfig({ root, envDir: false }, "serve");
+  assert.equal(server.fs.strict, true);
+  assert.deepEqual(server.fs.allow, [normalizePath(workspace)]);
+});
 
 test("all frontend workspaces require and lock Vite 8.4.2 or later", () => {
   const root = new URL("../../../", import.meta.url);
