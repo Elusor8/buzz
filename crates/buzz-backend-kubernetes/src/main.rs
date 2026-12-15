@@ -36,7 +36,7 @@ fn main() {
     // The release build compiles every sidecar in one cargo invocation, which
     // unifies the `ring` and `aws-lc-rs` features and leaves rustls unable to
     // auto-select — so this is an explicit install, not a default.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {
