@@ -34,3 +34,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 [dev-dependencies]
 tower = { workspace = true }
+# The API-server harness below is a stand-in for kube-apiserver's TLS stack.
+# It must be able to negotiate the hybrid groups that stack selects, which the
+# ring provider cannot. This dev-dependency does not change the binary: main
+# still installs whatever process provider the product code installs.
+nostr = { workspace = true }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
