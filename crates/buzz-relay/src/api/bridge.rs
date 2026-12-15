@@ -77,6 +77,38 @@ pub(crate) fn verify_bridge_auth_with_options(
     require_auth_token: bool,
     require_payload: bool,
 ) -> Result<(nostr::PublicKey, [u8; 32]), (StatusCode, Json<Value>)> {
+    verify_bridge_auth_at(
+        headers,
+        method,
+        url,
+        body,
+        require_auth_token,
+        require_payload,
+    )
+    .map(|auth| (auth.pubkey, auth.event_id_bytes))
+}
+
+/// Result of [`verify_bridge_auth_at`].
+pub(crate) struct BridgeAuth {
+    pub pubkey: nostr::PublicKey,
+    /// Event ID for replay detection (zero hash in X-Pubkey dev mode).
+    pub event_id_bytes: [u8; 32],
+    /// `created_at` of the verified NIP-98 event; the current time in X-Pubkey
+    /// dev mode, which carries no signed event.
+    pub created_at: u64,
+}
+
+/// Like [`verify_bridge_auth_with_options`], but also returns the verified
+/// NIP-98 event's `created_at` for checks bound to the authentication time,
+/// such as NIP-OA attestation bounds in relay membership.
+pub(crate) fn verify_bridge_auth_at(
+    headers: &HeaderMap,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    require_auth_token: bool,
+    require_payload: bool,
+) -> Result<BridgeAuth, (StatusCode, Json<Value>)> {
     // Try NIP-98 first (Authorization: Nostr <base64>)
     if let Some(auth_str) = headers
         .get("authorization")
@@ -111,7 +143,11 @@ pub(crate) fn verify_bridge_auth_with_options(
         let pubkey = buzz_auth::verify_nip98_event(&event_json, url, method, body)
             .map_err(|e| api_error(StatusCode::UNAUTHORIZED, &format!("NIP-98: {e}")))?;
 
-        return Ok((pubkey, event_id_bytes));
+        return Ok(BridgeAuth {
+            pubkey,
+            event_id_bytes,
+            created_at: event.created_at.as_secs(),
+        });
     }
 
     // Dev-mode fallback: X-Pubkey header (only when require_auth_token is false)
@@ -120,7 +156,11 @@ pub(crate) fn verify_bridge_auth_with_options(
             let pubkey = nostr::PublicKey::from_hex(hex_val)
                 .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "invalid X-Pubkey hex"))?;
             // Zero event ID — no replay detection needed for dev mode
-            return Ok((pubkey, [0u8; 32]));
+            return Ok(BridgeAuth {
+                pubkey,
+                event_id_bytes: [0u8; 32],
+                created_at: nostr::Timestamp::now().as_secs(),
+            });
         }
     }
 
@@ -637,21 +677,21 @@ pub async fn submit_event(
         })?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/events");
-    let (pubkey, event_id_bytes) = verify_bridge_auth(
+    let auth = verify_bridge_auth_at(
         &headers,
         "POST",
         &url,
         Some(&body),
         state.config.require_auth_token,
+        false,
     )?;
-    let pubkey_hex = pubkey.to_hex();
+    let pubkey_hex = auth.pubkey.to_hex();
 
     // Everything after auth — admission, replay, membership, parse, ingest —
     // runs inside the helper.  The thin wrapper here owns the single terminal
     // attribution line so it fires for every outcome, including admission/
     // replay/membership failures that previously returned before any log fired.
-    let outcome =
-        submit_event_authed(&state, &tenant, &headers, &body, pubkey, event_id_bytes).await;
+    let outcome = submit_event_authed(&state, &tenant, &headers, &body, auth).await;
 
     match &outcome {
         SubmitOutcome::Ok { accepted, .. } => {
@@ -756,9 +796,13 @@ async fn submit_event_authed(
     tenant: &TenantContext,
     headers: &HeaderMap,
     body: &[u8],
-    pubkey: nostr::PublicKey,
-    event_id_bytes: [u8; 32],
+    auth: BridgeAuth,
 ) -> SubmitOutcome {
+    let BridgeAuth {
+        pubkey,
+        event_id_bytes,
+        created_at: auth_created_at,
+    } = auth;
     // Admission and replay checks fire before body parse — a 429 or replay
     // reject on a malformed body must still be attributed.
     if let Err(e) = enforce_http_admission(state, tenant, &pubkey).await {
@@ -806,6 +850,7 @@ async fn submit_event_authed(
         tenant.community(),
         &pubkey_bytes,
         auth_tag,
+        auth_created_at,
     )
     .await
     {
@@ -905,21 +950,21 @@ pub async fn query_events(
         })?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/query");
-    let (pubkey, event_id_bytes) = verify_bridge_auth(
+    let auth = verify_bridge_auth_at(
         &headers,
         "POST",
         &url,
         Some(&body),
         state.config.require_auth_token,
+        false,
     )?;
-    let pubkey_hex = pubkey.to_hex();
+    let pubkey_hex = auth.pubkey.to_hex();
 
     // Admission, replay, membership, and filter execution all run inside the
     // helper.  The single terminal attribution line fires here from the Result
     // so every outcome — including admission/replay/membership failures that
     // previously returned before any log — is attributed.
-    let result =
-        query_events_authed(&state, &tenant, &headers, &body, pubkey, event_id_bytes).await;
+    let result = query_events_authed(&state, &tenant, &headers, &body, auth).await;
     match &result {
         Ok(Json(Value::Array(events))) => {
             tracing::info!(
@@ -953,9 +998,13 @@ async fn query_events_authed(
     tenant: &TenantContext,
     headers: &HeaderMap,
     body: &[u8],
-    pubkey: nostr::PublicKey,
-    event_id_bytes: [u8; 32],
+    auth: BridgeAuth,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let BridgeAuth {
+        pubkey,
+        event_id_bytes,
+        created_at: auth_created_at,
+    } = auth;
     enforce_http_admission(state, tenant, &pubkey).await?;
     check_nip98_replay(state, tenant, event_id_bytes).await?;
     let pubkey_bytes = pubkey.to_bytes().to_vec();
@@ -966,6 +1015,7 @@ async fn query_events_authed(
         tenant.community(),
         &pubkey_bytes,
         auth_tag,
+        auth_created_at,
     )
     .await?;
 
@@ -1348,21 +1398,21 @@ pub async fn count_events(
         })?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/count");
-    let (pubkey, event_id_bytes) = verify_bridge_auth(
+    let auth = verify_bridge_auth_at(
         &headers,
         "POST",
         &url,
         Some(&body),
         state.config.require_auth_token,
+        false,
     )?;
-    let pubkey_hex = pubkey.to_hex();
+    let pubkey_hex = auth.pubkey.to_hex();
 
     // Admission, replay, membership, and count execution all run inside the
     // helper.  The single terminal attribution line fires here from the Result
     // so every outcome — including admission/replay/membership failures that
     // previously returned before any log — is attributed.
-    let result =
-        count_events_authed(&state, &tenant, &headers, &body, pubkey, event_id_bytes).await;
+    let result = count_events_authed(&state, &tenant, &headers, &body, auth).await;
     match &result {
         Ok(Json(value)) => {
             let count = value.get("count").and_then(Value::as_u64);
@@ -1394,9 +1444,13 @@ async fn count_events_authed(
     tenant: &TenantContext,
     headers: &HeaderMap,
     body: &[u8],
-    pubkey: nostr::PublicKey,
-    event_id_bytes: [u8; 32],
+    auth: BridgeAuth,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let BridgeAuth {
+        pubkey,
+        event_id_bytes,
+        created_at: auth_created_at,
+    } = auth;
     enforce_http_admission(state, tenant, &pubkey).await?;
     check_nip98_replay(state, tenant, event_id_bytes).await?;
     let pubkey_bytes = pubkey.to_bytes().to_vec();
@@ -1407,6 +1461,7 @@ async fn count_events_authed(
         tenant.community(),
         &pubkey_bytes,
         auth_tag,
+        auth_created_at,
     )
     .await?;
 
