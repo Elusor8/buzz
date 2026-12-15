@@ -105,15 +105,28 @@ enum ProductFeedbackCommand {
     },
 }
 
+fn install_relay_tls_provider() {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("failed to install rustls crypto provider");
+}
+
+#[cfg(test)]
+#[path = "../../test_support/relay_tls.rs"]
+mod relay_tls;
+
+#[test]
+fn admin_prefers_hybrid_key_exchange() {
+    relay_tls::assert_installed_provider(install_relay_tls_provider);
+}
+
 #[tokio::main]
 async fn main() {
     // Install the aws-lc-rs CryptoProvider for rustls. The workspace redis TLS
     // feature compiles both aws-lc-rs and ring in transitively, so rustls can't
     // auto-select a provider and would panic on the first rediss:// (ElastiCache)
     // Redis TLS connection without this. Mirrors buzz-relay's main().
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("failed to install rustls crypto provider");
+    install_relay_tls_provider();
 
     let cli = Cli::parse();
 

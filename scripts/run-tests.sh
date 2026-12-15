@@ -90,6 +90,19 @@ run_unit_tests() {
   run_test_step "buzz-cli tests" \
     cargo test -p buzz-cli -- --nocapture
 
+  # CLI and Kubernetes already run their provider tests in their full suites.
+  # Keep the remaining targets separate, matching the nextest path in Justfile.
+  run_test_step "acp TLS provider" \
+    cargo test -p buzz-acp --lib acp_prefers_hybrid_key_exchange
+  run_test_step "dev_mcp TLS provider" \
+    cargo test -p buzz-dev-mcp --lib dev_mcp_prefers_hybrid_key_exchange
+  run_test_step "admin TLS provider" \
+    cargo test -p buzz-admin --bin buzz-admin admin_prefers_hybrid_key_exchange
+  run_test_step "relay TLS provider" \
+    cargo test -p buzz-relay --bin buzz-relay relay_prefers_hybrid_key_exchange
+  run_test_step "mention TLS provider" \
+    cargo test -p buzz-test-client --bin mention mention_prefers_hybrid_key_exchange
+
   # buzz-db migrator/lint unit tests (no infra): guard the embedded-migrator
   # invariant (exactly the consolidated 0001; cutover/backfill stays an operator
   # script, not startup state) and the tenant-scoping lints. The Postgres-backed

@@ -83,6 +83,21 @@ impl EmissionScope {
 
 const USAGE_METRICS_LOCK_KEY: i64 = 0x4255_5A5A_4D45_5452;
 
+fn install_relay_tls_provider() {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("failed to install rustls crypto provider");
+}
+
+#[cfg(test)]
+#[path = "../../test_support/relay_tls.rs"]
+mod relay_tls;
+
+#[test]
+fn relay_prefers_hybrid_key_exchange() {
+    relay_tls::assert_installed_provider(install_relay_tls_provider);
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Install the aws-lc-rs CryptoProvider for rustls. Required before any
@@ -90,9 +105,7 @@ async fn main() -> anyhow::Result<()> {
     // both aws-lc-rs and ring are compiled in transitively, so rustls can't
     // auto-select a provider and would panic at first use without this. Not
     // ring: ring has no hybrid post-quantum key exchange.
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("failed to install rustls crypto provider");
+    install_relay_tls_provider();
 
     // JSON-only structured logs — simple, machine-parseable, CAKE-compatible.
     // If OTEL_EXPORTER_OTLP_ENDPOINT is set, also attach an OpenTelemetry tracing
