@@ -1133,6 +1133,32 @@ mod tests {
     }
 
     #[test]
+    fn source_accounting_keeps_independent_entries() {
+        let relay = Relay::new();
+        assert!(!relay.reserve_id(&id(1), ip(1)));
+        assert!(!relay.reserve_id(&id(2), ip(1)));
+        assert!(!relay.reserve_id(&id(3), ip(2)));
+
+        let seen = relay.seen_ids.lock();
+        assert_eq!(seen.iter().filter(|e| e.source == ip(1)).count(), 2);
+        assert_eq!(seen.iter().filter(|e| e.source == ip(2)).count(), 1);
+    }
+
+    #[test]
+    fn source_accounting_does_not_charge_a_duplicate_to_another_source() {
+        let relay = Relay::new();
+        assert!(!relay.reserve_id(&id(1), ip(1)));
+        assert!(relay.reserve_id(&id(1), ip(2)));
+        assert!(!relay.reserve_id(&id(2), ip(2)));
+        relay.unreserve_id(&id(2));
+
+        let seen = relay.seen_ids.lock();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id, id(1));
+        assert_eq!(seen[0].source, ip(1));
+    }
+
+    #[test]
     fn one_source_flood_neither_refuses_nor_displaces_others() {
         let relay = Relay::new();
         let victim = ip(1);
