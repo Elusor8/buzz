@@ -23,6 +23,14 @@ export default defineConfig({
         ...devices["Desktop Chrome"],
       },
     },
+    {
+      name: "repo-identity",
+      testMatch: ["**/repo-announcement-identity.spec.ts"],
+      use: {
+        ...devices["Desktop Chrome"],
+        channel: "chrome",
+      },
+    },
   ],
   webServer: {
     command: "pnpm exec vite preview --port 4173 --strictPort --host 127.0.0.1",
