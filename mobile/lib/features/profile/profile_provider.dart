@@ -26,12 +26,15 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
     final events = await session.fetchHistory(NostrFilters.profile(myPk));
     if (events.isEmpty) return null;
     final data = ProfileData.fromEvent(events.first);
+    final nip05Handle = await ref
+        .read(nip05VerifierProvider)
+        .verifyProfile(data);
     return UserProfile(
       pubkey: data.pubkey,
       displayName: data.displayName,
       avatarUrl: data.avatarUrl,
       about: data.about,
-      nip05Handle: data.nip05,
+      nip05Handle: nip05Handle,
     );
   }
 

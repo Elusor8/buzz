@@ -48,19 +48,24 @@ final mentionUserSearchProvider = FutureProvider.autoDispose
         }
       }
 
-      return [
-        for (final event in latestByPubkey.values) _profileFromEvent(event),
-      ];
+      final verifier = ref.read(nip05VerifierProvider);
+      return Future.wait([
+        for (final event in latestByPubkey.values)
+          _profileFromEvent(event, verifier),
+      ]);
     });
 
-UserProfile _profileFromEvent(NostrEvent event) {
+Future<UserProfile> _profileFromEvent(
+  NostrEvent event,
+  Nip05Verifier verifier,
+) async {
   final data = ProfileData.fromEvent(event);
   return UserProfile(
     pubkey: event.pubkey.toLowerCase(),
     displayName: data.displayName,
     avatarUrl: data.avatarUrl,
     about: data.about,
-    nip05Handle: data.nip05,
+    nip05Handle: await verifier.verifyProfile(data),
     ownerPubkey: verifiedOaOwnerPubkey(event.tags, event.pubkey),
   );
 }

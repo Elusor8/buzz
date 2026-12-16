@@ -259,14 +259,18 @@ class ProfileData {
   final String? displayName;
   final String? avatarUrl;
   final String? about;
-  final String? nip05;
+
+  /// The `nip05` text exactly as the author published it. Self-asserted and
+  /// unverified: never display it as an identity without
+  /// `Nip05Verifier.verifyProfile`.
+  final String? claimedNip05;
 
   const ProfileData({
     required this.pubkey,
     this.displayName,
     this.avatarUrl,
     this.about,
-    this.nip05,
+    this.claimedNip05,
   });
 
   factory ProfileData.fromEvent(NostrEvent event) {
@@ -281,7 +285,7 @@ class ProfileData {
           (meta['display_name'] as String?) ?? (meta['name'] as String?),
       avatarUrl: meta['picture'] as String?,
       about: meta['about'] as String?,
-      nip05: meta['nip05'] as String?,
+      claimedNip05: meta['nip05'] is String ? meta['nip05'] as String : null,
     );
   }
 }
