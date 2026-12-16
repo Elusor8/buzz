@@ -2875,6 +2875,24 @@ async fn ingest_event_inner(
         });
     }
 
+    // A repo announcement is authorized by its name reservation: claim the
+    // name for this author first, and only then store the event, so an
+    // announcement for a name held by someone else is never persisted.
+    let git_repo_reservation = if kind_u32 == KIND_GIT_REPO_ANNOUNCEMENT {
+        use crate::handlers::side_effects::{reserve_git_repo_name, GitRepoReservationError};
+        match reserve_git_repo_name(tenant, &event, state).await {
+            Ok(reservation) => Some(reservation),
+            Err(GitRepoReservationError::Rejected(msg)) => {
+                return Err(IngestError::Rejected(msg));
+            }
+            Err(GitRepoReservationError::Internal(e)) => {
+                return Err(IngestError::Internal(format!("error: {e}")));
+            }
+        }
+    } else {
+        None
+    };
+
     let (stored_event, was_inserted) = if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.
         // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
@@ -2886,18 +2904,33 @@ async fn ingest_event_inner(
     } else if is_parameterized_replaceable(kind_u32) {
         // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
         let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
-        if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
-            return Err(IngestError::Rejected(format!(
+        let stored = if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
+            Err(IngestError::Rejected(format!(
                 "invalid: d tag too long ({} bytes, max {})",
                 d_tag.len(),
                 buzz_db::event::D_TAG_MAX_LEN,
-            )));
+            )))
+        } else {
+            state
+                .db
+                .replace_parameterized_event(tenant.community(), &event, &d_tag, channel_id)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: {e}")))
+        };
+        match stored {
+            Ok(result) => result,
+            Err(e) => {
+                if let Some(reservation) = &git_repo_reservation {
+                    crate::handlers::side_effects::release_unstored_git_repo_name(
+                        tenant,
+                        state,
+                        reservation,
+                    )
+                    .await;
+                }
+                return Err(e);
+            }
         }
-        state
-            .db
-            .replace_parameterized_event(tenant.community(), &event, &d_tag, channel_id)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {e}")))?
     } else {
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
         match state
@@ -2935,11 +2968,38 @@ async fn ingest_event_inner(
     };
 
     if !was_inserted {
+        if let Some(reservation) = &git_repo_reservation {
+            crate::handlers::side_effects::release_unstored_git_repo_name(
+                tenant,
+                state,
+                reservation,
+            )
+            .await;
+        }
         return Ok(IngestResult {
             event_id: event_id_hex,
             accepted: true,
             message: "duplicate:".into(),
         });
+    }
+
+    if let Some(reservation) = git_repo_reservation {
+        let fresh = reservation.is_fresh();
+        if let Err(e) = crate::handlers::side_effects::complete_git_repo_announcement(
+            tenant,
+            &event,
+            state,
+            reservation,
+        )
+        .await
+        {
+            error!(event_id = %event_id_hex, kind = kind_u32, "Side effect failed: {e}");
+            if fresh {
+                return Err(IngestError::Internal(format!(
+                    "error: repo announcement rolled back: {e}"
+                )));
+            }
+        }
     }
 
     if crate::handlers::side_effects::is_side_effect_kind(kind_u32) {
