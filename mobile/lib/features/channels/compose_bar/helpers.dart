@@ -260,7 +260,8 @@ class _NonMemberAddOutcome {
 
 /// Adds mentioned non-members to the channel before a send.
 ///
-/// Agents are added silently with the `bot` role; humans are only passed here
+/// Agents with a verified NIP-OA owner are added silently with the `bot` role;
+/// everyone else is treated as a human and is only passed here
 /// after they have been explicitly invited from the mention prompt.
 ///
 /// A rejection is reported, never thrown: the send is fire-and-forget, so an
@@ -369,7 +370,9 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   for (final candidate in selectedMentions) {
     final pubkey = candidate.pubkey.toLowerCase();
     if (memberPubkeys.contains(pubkey) || !seen.add(pubkey)) continue;
-    if (candidate.isAgent) {
+    // Silent bot adds skip the invite prompt, so they require a verified
+    // NIP-OA owner: any account can publish a kind:10100 agent profile.
+    if (candidate.isAgent && candidate.ownerPubkey != null) {
       agentPubkeys.add(pubkey);
     } else {
       humans.add(candidate);

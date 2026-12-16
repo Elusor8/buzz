@@ -78,6 +78,9 @@ List<MentionCandidate> buildMentionCandidates({
     );
   }
 
+  // Any account can publish a kind:10100 profile, so a directory entry alone
+  // is not proof of an agent: only a verified NIP-OA owner is. Unverified
+  // entries can still surface through user search, but only as people.
   final directoryPubkeys = <String>{};
   final sharedAgentPubkeys = <String>{};
   for (final agent in relayAgents) {
@@ -91,8 +94,9 @@ List<MentionCandidate> buildMentionCandidates({
     final pk = agent.pubkey;
     if (seen.contains(pk)) continue;
     if (!sharedAgentPubkeys.contains(pk)) continue;
-    seen.add(pk);
     final profile = userCache[pk];
+    if ((ownerByAgentPubkey[pk] ?? profile?.ownerPubkey) == null) continue;
+    seen.add(pk);
     candidates.add(
       MentionCandidate(
         pubkey: pk,
@@ -113,8 +117,8 @@ List<MentionCandidate> buildMentionCandidates({
     final pk = profile.pubkey.toLowerCase();
     if (seen.contains(pk)) continue;
     final ownerPubkey = ownerByAgentPubkey[pk] ?? profile.ownerPubkey;
-    final isAgent = ownerPubkey != null || directoryPubkeys.contains(pk);
-    if (isAgent) {
+    final isAgent = ownerPubkey != null;
+    if (isAgent || directoryPubkeys.contains(pk)) {
       // Mirrors desktop's `shouldHideAgentFromMentions` for non-member
       // agents: show only when invocable. Invocable = owned by the current
       // user (desktop's managed-agent semantics, derived here from the
