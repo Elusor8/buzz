@@ -42,6 +42,8 @@ mod terminal_runtime;
 mod terminal_transport;
 #[cfg(target_os = "macos")]
 mod tray_menu;
+#[cfg(test)]
+mod unverified_nip05_identity_tests;
 mod util;
 #[cfg(target_os = "linux")]
 pub mod webkit_rendering;
