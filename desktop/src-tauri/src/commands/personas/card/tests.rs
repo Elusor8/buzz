@@ -3,6 +3,8 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[test]
 fn archive_file_name_validation_rejects_escapes() {
@@ -396,4 +398,216 @@ fn minted_card_serializes_memory_level_snake_case_value() {
     };
     let json = serde_json::to_value(&minted).unwrap();
     assert_eq!(json["memoryLevel"], "core");
+}
+
+/// Avatar image served by the loopback probes below. Distinct pixels so a
+/// fetched body can be told apart from an empty response.
+fn marker_png() -> Vec<u8> {
+    let image = image::RgbImage::from_fn(2, 2, |x, y| image::Rgb([0x11, 0x22, (x + y) as u8]));
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("marker png encodes");
+    png
+}
+
+#[derive(Clone)]
+enum ProbeBody {
+    Bytes(Vec<u8>),
+    Redirect(String),
+}
+
+/// Accept connections on `listener` and count them. The card mint must not
+/// open one: a refusal that still connects has already performed the fetch.
+fn serve_probe(listener: std::net::TcpListener, body: ProbeBody, hits: &Arc<AtomicUsize>) {
+    listener
+        .set_nonblocking(true)
+        .expect("probe listener must be nonblocking");
+    let hits = Arc::clone(hits);
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let response = match &body {
+                        ProbeBody::Bytes(bytes) => {
+                            let mut response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            )
+                            .into_bytes();
+                            response.extend_from_slice(bytes);
+                            response
+                        }
+                        ProbeBody::Redirect(location) => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes(),
+                    };
+                    let _ = std::io::Write::write_all(&mut stream, &response);
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn spawn_probe(bind_addr: &str, body: ProbeBody) -> (String, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind(bind_addr).unwrap_or_else(|err| {
+        panic!("failed to bind avatar probe on {bind_addr}: {err}");
+    });
+    let addr = listener.local_addr().expect("probe address");
+    let hits = Arc::new(AtomicUsize::new(0));
+    serve_probe(listener, body, &hits);
+    let url = match addr {
+        std::net::SocketAddr::V4(v4) => format!("http://{}:{}", v4.ip(), v4.port()),
+        std::net::SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
+    };
+    (url, hits)
+}
+
+/// Bind the same port on IPv4 and IPv6 loopback so a `localhost` URL reaches
+/// the probe whichever family the resolver returns first.
+fn spawn_localhost_probe(body: ProbeBody) -> (u16, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    for _ in 0..32 {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind v4");
+        let port = v4.local_addr().expect("v4 addr").port();
+        drop(v4);
+        let v4 = std::net::TcpListener::bind(("127.0.0.1", port));
+        let v6 = std::net::TcpListener::bind(("::1", port));
+        if let (Ok(v4), Ok(v6)) = (v4, v6) {
+            serve_probe(v4, body.clone(), &hits);
+            serve_probe(v6, body, &hits);
+            return (port, hits);
+        }
+    }
+    panic!("could not bind localhost on one port for both families");
+}
+
+/// The mint may download an avatar only when that download cannot reach a
+/// loopback, link-local, or private host, including through a redirect.
+///
+/// A downloaded image is the design-API input (`image_data_url`) and the
+/// bytes inlined into an unlocked card (`manifest_avatar_bytes`). Either one
+/// means the internal response left the machine's card mint.
+async fn assert_avatar_download_stays_off_probes(url: &str, probes: &[Arc<AtomicUsize>]) {
+    let fetched = fetch_avatar(url, None).await;
+    let contacts: usize = probes.iter().map(|hits| hits.load(Ordering::SeqCst)).sum();
+    let prepared_for_designer = fetched
+        .as_ref()
+        .ok()
+        .and_then(|bytes| image_data_url(bytes, 1024).ok());
+    let inlined_in_card = fetched.as_ref().ok().and_then(|bytes| {
+        manifest_avatar_bytes(false, bytes, Some(url))
+            .ok()
+            .flatten()
+    });
+    assert_eq!(
+        contacts,
+        0,
+        "card mint connected to {url} (design image ready: {}, card manifest bytes: {})",
+        prepared_for_designer.is_some(),
+        inlined_in_card.as_ref().map(Vec::len).unwrap_or(0),
+    );
+    assert!(fetched.is_err(), "card mint read an avatar body from {url}");
+    assert!(
+        prepared_for_designer.is_none(),
+        "internal avatar was encoded as the card design image"
+    );
+    assert!(
+        inlined_in_card.is_none(),
+        "internal avatar was inlined into the card manifest"
+    );
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_does_not_read_loopback_image() {
+    let (base, hits) = spawn_probe("127.0.0.1:0", ProbeBody::Bytes(marker_png()));
+    assert_avatar_download_stays_off_probes(&format!("{base}/avatar.png"), &[hits]).await;
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_does_not_read_ipv6_loopback_image() {
+    let (base, hits) = spawn_probe("[::1]:0", ProbeBody::Bytes(marker_png()));
+    assert_avatar_download_stays_off_probes(&format!("{base}/avatar.png"), &[hits]).await;
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_does_not_read_other_loopback_octets() {
+    let (base, hits) = spawn_probe("127.1.2.3:0", ProbeBody::Bytes(marker_png()));
+    assert_avatar_download_stays_off_probes(&format!("{base}/avatar.png"), &[hits]).await;
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_does_not_read_unspecified_address() {
+    let (base, hits) = spawn_probe("127.0.0.1:0", ProbeBody::Bytes(marker_png()));
+    let port = base.rsplit(':').next().expect("port");
+    assert_avatar_download_stays_off_probes(&format!("http://0.0.0.0:{port}/avatar.png"), &[hits])
+        .await;
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_does_not_read_ipv4_mapped_loopback() {
+    let (base, hits) = spawn_probe("127.0.0.1:0", ProbeBody::Bytes(marker_png()));
+    let port = base.rsplit(':').next().expect("port");
+    assert_avatar_download_stays_off_probes(
+        &format!("http://[::ffff:127.0.0.1]:{port}/avatar.png"),
+        &[hits],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_does_not_follow_redirect_to_loopback_image() {
+    let (image_base, image_hits) = spawn_probe("127.0.0.2:0", ProbeBody::Bytes(marker_png()));
+    let image_url = format!("{image_base}/secret.png");
+    let (redirect_base, redirect_hits) = spawn_probe("127.0.0.1:0", ProbeBody::Redirect(image_url));
+    assert_avatar_download_stays_off_probes(
+        &format!("{redirect_base}/avatar.png"),
+        &[redirect_hits, image_hits],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_does_not_follow_localhost_redirect() {
+    let (image_base, image_hits) = spawn_probe("127.0.0.2:0", ProbeBody::Bytes(marker_png()));
+    let (port, redirect_hits) =
+        spawn_localhost_probe(ProbeBody::Redirect(format!("{image_base}/secret.png")));
+    assert_avatar_download_stays_off_probes(
+        &format!("http://localhost:{port}/avatar.png"),
+        &[redirect_hits, image_hits],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn card_mint_avatar_download_refuses_link_local_and_private_literals() {
+    let urls = [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.255.255.1/avatar.png",
+        "http://192.168.0.8/avatar.png",
+        "http://172.16.0.9/avatar.png",
+    ];
+    for url in urls {
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), fetch_avatar(url, None)).await;
+        match result {
+            Ok(Err(_)) => {}
+            Ok(Ok(bytes)) => panic!("{url} returned {} avatar bytes", bytes.len()),
+            Err(_) => panic!("{url} was contacted and was still in flight after 2s"),
+        }
+    }
 }

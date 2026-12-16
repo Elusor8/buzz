@@ -173,6 +173,51 @@ test("catalog avatars keep bounded http URLs and drop unsafe schemes", () => {
   assert.equal(unsafe[0].avatarUrl, null);
 });
 
+test("shared agent avatars on loopback, link-local, or private hosts are dropped", () => {
+  // These are the addresses a publisher can put in avatar_url. The catalog
+  // projection is what Add copies onto the local agent (usePersonaActions
+  // passes `avatarUrl: persona.avatarUrl` into createPersona).
+  const internal = [
+    "http://127.0.0.1/avatar.png",
+    "http://127.0.0.2:9/avatar.png",
+    "https://127.0.0.1/avatar.png",
+    "http://localhost/avatar.png",
+    "http://localhost:3000/secret.png",
+    "http://[::1]/avatar.png",
+    "http://[::ffff:127.0.0.1]/avatar.png",
+    "http://0.0.0.0/avatar.png",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.1.2.3/avatar.png",
+    "http://192.168.1.20/avatar.png",
+    "http://172.16.5.4/avatar.png",
+    "https://192.168.1.1/avatar.png",
+  ];
+  for (const avatarUrl of internal) {
+    assert.equal(catalogAvatarUrl(avatarUrl), null, avatarUrl);
+  }
+});
+
+test("adding a shared agent does not keep a loopback avatar on the local record", () => {
+  const persona = catalogPersonasFromPublications(
+    catalogPublicationsFromEvents([
+      personaEvent({
+        createdAt: 1,
+        id: "internal-avatar",
+        avatarUrl: "http://127.0.0.1/avatar.png",
+      }),
+    ]),
+    [],
+    BOB,
+  )[0];
+  // Same expression handleSetActive passes to createPersona.
+  const createInput = {
+    displayName: persona.displayName,
+    avatarUrl: persona.avatarUrl ?? undefined,
+    systemPrompt: persona.systemPrompt,
+  };
+  assert.equal(createInput.avatarUrl, undefined);
+});
+
 /** The avatar a catalog entry projects for `avatarUrl`, or null if dropped. */
 function catalogAvatarUrl(avatarUrl) {
   const personas = catalogPersonasFromPublications(
