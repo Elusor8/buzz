@@ -71,10 +71,90 @@ function isSafeHttpUrl(value: unknown): value is string {
   }
   try {
     const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    return (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      !isInternalHostname(parsed.hostname)
+    );
   } catch {
     return false;
   }
+}
+
+function isInternalIpv4(octets: readonly number[]): boolean {
+  const [a = 0, b = 0] = octets;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && octets[2] === 0) ||
+    (a === 198 && (b === 18 || b === 19))
+  );
+}
+
+/**
+ * Expand an IPv6 literal (no brackets) into 8 groups. WHATWG URL parsing
+ * serializes IPv6 hosts in pure hex, so no dotted-quad tail can appear.
+ */
+function ipv6Groups(literal: string): number[] | null {
+  const halves = literal.split("::");
+  if (halves.length > 2) return null;
+  const parse = (part: string | undefined) =>
+    part ? part.split(":").map((group) => Number.parseInt(group, 16)) : [];
+  const head = parse(halves[0]);
+  const rest = parse(halves[1]);
+  if ([...head, ...rest].some((group) => !Number.isInteger(group))) {
+    return null;
+  }
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  const groups = [...head, ...Array.from({ length: fill }, () => 0), ...rest];
+  return groups.length === 8 ? groups : null;
+}
+
+function isInternalIpv6(literal: string): boolean {
+  const groups = ipv6Groups(literal);
+  if (!groups) return true;
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] =
+    groups;
+  const embeddedV4 = [g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff];
+  const upperZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (upperZero && (g5 === 0 || g5 === 0xffff)) {
+    // ::, ::1, IPv4-compatible and IPv4-mapped addresses.
+    return g5 === 0 && g6 === 0 ? true : isInternalIpv4(embeddedV4);
+  }
+  if (g0 === 0x64 && g1 === 0xff9b) return isInternalIpv4(embeddedV4);
+  if (g0 === 0x2002) {
+    return isInternalIpv4([g1 >> 8, g1 & 0xff, g2 >> 8, g2 & 0xff]);
+  }
+  return (
+    (g0 & 0xfe00) === 0xfc00 ||
+    (g0 & 0xffc0) === 0xfe80 ||
+    (g0 & 0xffc0) === 0xfec0 ||
+    (g0 & 0xff00) === 0xff00 ||
+    (g0 === 0x2001 && g1 === 0x0db8)
+  );
+}
+
+/**
+ * Whether a parsed URL hostname names this machine or a non-public network.
+ *
+ * WHATWG URL parsing already canonicalizes IPv4 shorthand (`0x7f.1`,
+ * `2130706433`) to dotted quads and IPv6 to bracketed hex, so only those two
+ * literal shapes need range checks. Hostnames that resolve to internal
+ * addresses are refused by the desktop's avatar download itself.
+ */
+function isInternalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/u, "");
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return isInternalIpv6(host.slice(1, -1));
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host);
+  return ipv4 !== null && isInternalIpv4(ipv4.slice(1).map(Number));
 }
 
 /**

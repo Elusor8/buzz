@@ -27,6 +27,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
+mod avatar;
+
+use self::avatar::{fetch_avatar, fetch_relay_avatar};
 use super::super::export_util::save_bytes_with_dialog;
 use super::snapshot::{
     memory_entries_from_listing, parse_memory_level, resolve_from_lists,
@@ -671,11 +674,15 @@ pub async fn mint_agent_card(
             // require Blossom get-auth. Mint the header ONLY for same-origin URLs
             // so the token never leaves the relay (same contract as
             // `media_download.rs`).
+            // Any other origin is publisher-chosen (shared agents, kind:0
+            // pictures), so it may only reach public addresses.
             let relay_base = crate::relay::relay_api_base_url_with_override(&state);
-            let auth = is_same_origin(url, &relay_base)
-                .then(|| crate::commands::media::mint_media_get_auth(&state, &relay_base))
-                .flatten();
-            fetch_avatar(url, auth.as_deref()).await?
+            if is_same_origin(url, &relay_base) {
+                let auth = crate::commands::media::mint_media_get_auth(&state, &relay_base);
+                fetch_relay_avatar(url, auth.as_deref()).await?
+            } else {
+                fetch_avatar(url, None).await?
+            }
         }
         _ => {
             return Err(
@@ -904,25 +911,17 @@ fn is_same_origin(url: &str, relay_base: &str) -> bool {
     }
 }
 
-/// Fetch an avatar over HTTP with a hard size cap.
-///
-/// `auth` is an optional pre-minted Blossom get-auth header value, attached
-/// verbatim — the caller is responsible for only supplying it for
-/// relay-origin URLs. Redirects are not followed when auth is present
-/// (redirect-hop guard, same rule as `media_download.rs`).
-///
 /// The cap bounds network and memory, not just the final buffer: the
 /// Content-Length header is checked before any body bytes are read, and the
 /// body is streamed with a running count so a missing or dishonest header
 /// still cannot exceed the cap (same contract as `media_download.rs`).
-async fn fetch_avatar(url: &str, auth: Option<&str>) -> Result<Vec<u8>, String> {
+async fn download_avatar(
+    builder: reqwest::ClientBuilder,
+    url: &str,
+    auth: Option<&str>,
+) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
 
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
-    if auth.is_some() {
-        // Never let a relay 3xx forward the auth header across origins.
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
     let client = builder
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;

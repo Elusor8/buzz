@@ -329,6 +329,18 @@ fn media_get_auth_gate_is_same_origin_only() {
 }
 
 #[test]
+fn avatar_policy_rejects_documentation_addresses() {
+    use super::avatar::is_public_ip;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    assert!(!is_public_ip(v4.into()));
+    assert!(!is_public_ip(v4.to_ipv6_mapped().into()));
+    assert!(!is_public_ip(v6.into()));
+}
+
+#[test]
 fn avatar_cap_rejects_before_appending_crossing_chunk() {
     // The streaming accumulator must reject a chunk that would cross the
     // cap BEFORE buffering it — this is what bounds memory when
