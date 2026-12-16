@@ -185,6 +185,32 @@ function catalogAvatarUrl(avatarUrl) {
   return personas[0].avatarUrl;
 }
 
+test("shared avatar policy drops a documentation address but keeps an HTTP hostname", () => {
+  const allowed = "http://avatars.example/reviewer.png";
+  assert.equal(catalogAvatarUrl(allowed), allowed);
+  assert.equal(catalogAvatarUrl("http://[2001:db8::1]/reviewer.png"), null);
+});
+
+test("an added shared agent keeps its selection without restoring a dropped avatar", () => {
+  const publications = catalogPublicationsFromEvents([
+    personaEvent({
+      createdAt: 1,
+      id: "shared-reviewer",
+      avatarUrl: "https://[2001:db8::1]/reviewer.png",
+    }),
+  ]);
+  assert.equal(publications[0].agent.avatarUrl, null);
+
+  const copy = localPersona({
+    avatarUrl: "https://avatars.example/copy.png",
+    catalogSource: { ownerPubkey: ALICE, personaId: "reviewer" },
+  });
+  const [persona] = catalogPersonasFromPublications(publications, [copy], BOB);
+  assert.equal(persona.id, copy.id);
+  assert.equal(persona.isActive, true);
+  assert.equal(persona.avatarUrl, null);
+});
+
 // An emoji avatar is self-contained, so it is the one `data:` avatar that can
 // render on another member's machine. Dropping it left shared agents looking
 // avatar-less in the catalog.
