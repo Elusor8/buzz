@@ -83,19 +83,49 @@ class MediaGetAuthService {
     }
   }
 
+  /// A URL only counts as relay media when it would be fetched over the same
+  /// transport the relay itself uses: the read token is server-scoped, so an
+  /// `http` URL on a TLS relay would hand it to anyone on the network path.
+  /// Hosts and effective ports are compared per scheme, so default-port
+  /// normalization cannot make a cleartext origin look like the TLS one.
   bool _isRelayMediaUrl(Uri uri, Uri relayUri) {
-    if (uri.scheme != 'http' && uri.scheme != 'https') return false;
+    final relayScheme = _httpSchemeFor(relayUri.scheme);
+    if (relayScheme == null || uri.scheme.toLowerCase() != relayScheme) {
+      return false;
+    }
     if (uri.host.isEmpty || relayUri.host.isEmpty) return false;
-    // Extract the URL's origin and path. Query strings are ignored for media
-    // host/path detection, matching the fetch target shape used by descriptors.
-    final base = '${uri.scheme}://${uri.authority}';
-    final mediaAuthority = extractServerAuthority(base);
-    final relayAuthority = extractServerAuthority(_baseUrl);
-    if (mediaAuthority == null || relayAuthority == null) return false;
-    if (mediaAuthority.toLowerCase() != relayAuthority.toLowerCase()) {
+    if (_normalizeHost(uri.host) != _normalizeHost(relayUri.host)) {
+      return false;
+    }
+    if (_effectivePort(uri, relayScheme) !=
+        _effectivePort(relayUri, relayScheme)) {
       return false;
     }
     return uri.path.startsWith('/media/');
+  }
+
+  static String? _httpSchemeFor(String scheme) {
+    switch (scheme.toLowerCase()) {
+      case 'https':
+      case 'wss':
+        return 'https';
+      case 'http':
+      case 'ws':
+        return 'http';
+    }
+    return null;
+  }
+
+  static String _normalizeHost(String host) {
+    final normalized = host.trim().toLowerCase();
+    return normalized.endsWith('.')
+        ? normalized.substring(0, normalized.length - 1)
+        : normalized;
+  }
+
+  static int _effectivePort(Uri uri, String httpScheme) {
+    if (uri.hasPort) return uri.port;
+    return httpScheme == 'https' ? 443 : 80;
   }
 
   nostr.Event _buildGetAuthEvent(String nsec) {
