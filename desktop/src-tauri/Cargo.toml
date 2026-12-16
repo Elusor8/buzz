@@ -148,6 +148,9 @@ tracing = "0.1"
 
 [dev-dependencies]
 tauri-utils = "2"
+# Empty feature; enables `tauri::test` so media-proxy tests can host `AppState`
+# on a mock runtime without a webview. Not part of the production feature set.
+tauri = { version = "2", features = ["test"] }
 # `test-util` enables tokio's paused-clock (`start_paused`) so the relay
 # admission gate tests can assert exact wait durations without real sleeps.
 tokio = { version = "1", features = ["test-util"] }
