@@ -16,7 +16,7 @@
 //! calls hit the cache and silently refresh when expired.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -144,9 +144,14 @@ impl PkceOAuthTokenSource {
     pub fn new(cfg: PkceOAuthConfig) -> Result<Arc<Self>, AgentError> {
         let cache_path = cache_path_for(&cfg)?;
         if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent)
+            create_private_dir(parent)
                 .map_err(|e| AgentError::Llm(format!("oauth cache dir {parent:?}: {e}")))?;
         }
+        // Caches written by older builds may have been left world-readable,
+        // including the fixed-name temp file they wrote before renaming.
+        restrict_to_owner(&cache_path)
+            .map_err(|e| AgentError::Llm(format!("oauth cache mode {cache_path:?}: {e}")))?;
+        let _ = fs::remove_file(cache_path.with_extension("json.tmp"));
         let initial = read_cache(&cache_path);
         Ok(Arc::new(Self {
             cfg,
@@ -191,12 +196,25 @@ impl PkceOAuthTokenSource {
     fn save(&self, state: &mut Option<CachedToken>, token: CachedToken) -> Result<(), AgentError> {
         let body = serde_json::to_vec_pretty(&token)
             .map_err(|e| AgentError::Llm(format!("oauth cache serialize: {e}")))?;
+        if let Some(parent) = self.cache_path.parent() {
+            create_private_dir(parent)
+                .map_err(|e| AgentError::Llm(format!("oauth cache dir {parent:?}: {e}")))?;
+        }
         // Atomic rename so a concurrent reader never sees a partial write.
-        let tmp = self.cache_path.with_extension("json.tmp");
-        fs::write(&tmp, &body)
-            .map_err(|e| AgentError::Llm(format!("oauth cache write {tmp:?}: {e}")))?;
-        fs::rename(&tmp, &self.cache_path)
-            .map_err(|e| AgentError::Llm(format!("oauth cache rename: {e}")))?;
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix)
+            .map_err(|e| AgentError::Llm(format!("oauth cache tmp name: {e}")))?;
+        let tmp = self
+            .cache_path
+            .with_extension(format!("json.{}.tmp", hex::encode(suffix)));
+        if let Err(e) = write_private_file(&tmp, &body) {
+            let _ = fs::remove_file(&tmp);
+            return Err(AgentError::Llm(format!("oauth cache write {tmp:?}: {e}")));
+        }
+        if let Err(e) = fs::rename(&tmp, &self.cache_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(AgentError::Llm(format!("oauth cache rename: {e}")));
+        }
         *state = Some(token);
         Ok(())
     }
@@ -461,6 +479,74 @@ fn cache_path_for(cfg: &PkceOAuthConfig) -> Result<PathBuf, AgentError> {
             .join(&cfg.cache_namespace),
     };
     Ok(dir.join(format!("{hash}.json")))
+}
+
+/// Create `dir` (and missing ancestors) and leave `dir` itself owner-only.
+/// An existing `dir` from an older build is tightened, not just reused.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::other("not a directory"));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+/// Drop group/other access from an existing file. Missing files are fine.
+fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Write `body` to a new file that is owner-only from the moment it exists.
+/// `create_new` refuses a pre-existing path, so a file someone else already
+/// holds open (or left loose) is never reused.
+fn write_private_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(body)?;
+    file.sync_all()
 }
 
 fn read_cache(path: &PathBuf) -> Option<CachedToken> {
