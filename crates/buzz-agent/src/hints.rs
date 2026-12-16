@@ -37,34 +37,127 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-fn load_hint_files_impl(cwd: &Path, home: Option<&Path>) -> String {
-    let mut chain = match find_git_root(cwd) {
-        Some(root) => {
-            let mut c: Vec<PathBuf> = cwd
-                .ancestors()
-                .take_while(|a| a.starts_with(&root))
-                .map(|a| a.to_path_buf())
-                .collect();
-            // ancestors() yields cwd first, root last — reverse for root→cwd.
-            c.reverse();
-            c
-        }
-        None => vec![cwd.to_path_buf()],
+/// Directories whose `AGENTS.md` belongs to the project, ordered root→cwd.
+/// Paths are canonical; the first entry is the confinement root (the git root,
+/// or the session directory itself outside a repository).
+fn project_hint_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let Ok(cwd) = cwd.canonicalize() else {
+        return Vec::new();
     };
+    let root = find_git_root(&cwd).unwrap_or_else(|| cwd.clone());
+    let mut dirs: Vec<PathBuf> = cwd
+        .ancestors()
+        .take_while(|a| a.starts_with(&root))
+        .map(Path::to_path_buf)
+        .collect();
+    // ancestors() yields cwd first, root last — reverse for root→cwd.
+    dirs.reverse();
+    dirs
+}
 
-    // Prepend ~/AGENTS.md as global layer, unless ~ is already in the chain.
-    if let Some(home) = home {
-        if !chain.iter().any(|d| d == home) {
-            chain.insert(0, home.to_path_buf());
+/// Read each project `AGENTS.md` without leaving the confinement root.
+///
+/// The project tree may come from an untrusted repository, so a symlinked
+/// `AGENTS.md` (or a symlinked directory between the root and cwd) could
+/// otherwise point at any file the user can read. Each directory below the
+/// root and the hint file itself are opened relative to the already-open
+/// parent with `O_NOFOLLOW`, and the content is read from that same descriptor.
+#[cfg(unix)]
+fn read_project_hints(dirs: &[PathBuf]) -> Vec<String> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::path::Component;
+
+    let mut out = Vec::new();
+    let Some(root) = dirs.first() else {
+        return out;
+    };
+    let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let Ok(mut dir_fd) = open(root.as_path(), dir_flags, Mode::empty()) else {
+        return out;
+    };
+    let mut current = root.as_path();
+    for dir in dirs {
+        let Ok(rel) = dir.strip_prefix(current) else {
+            return out;
+        };
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                return out;
+            };
+            match openat(&dir_fd, name, dir_flags | OFlag::O_NOFOLLOW, Mode::empty()) {
+                Ok(fd) => dir_fd = fd,
+                Err(_) => return out,
+            }
+        }
+        current = dir.as_path();
+        if let Some(content) = read_hint_at(&dir_fd) {
+            out.push(content);
         }
     }
+    out
+}
+
+#[cfg(unix)]
+fn read_hint_at(dir_fd: &std::os::fd::OwnedFd) -> Option<String> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::io::Read;
+
+    // O_NONBLOCK keeps a FIFO named AGENTS.md from blocking the open.
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let fd = openat(dir_fd, "AGENTS.md", flags, Mode::empty()).ok()?;
+    let mut file = std::fs::File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some(content)
+}
+
+#[cfg(not(unix))]
+fn read_project_hints(dirs: &[PathBuf]) -> Vec<String> {
+    let Some(root) = dirs.first() else {
+        return Vec::new();
+    };
+    dirs.iter()
+        .filter_map(|dir| {
+            let path = dir.join("AGENTS.md");
+            if std::fs::symlink_metadata(&path)
+                .ok()?
+                .file_type()
+                .is_symlink()
+            {
+                return None;
+            }
+            let canonical = path.canonicalize().ok()?;
+            if !canonical.starts_with(root) {
+                return None;
+            }
+            std::fs::read_to_string(&canonical).ok()
+        })
+        .collect()
+}
+
+fn load_hint_files_impl(cwd: &Path, home: Option<&Path>) -> String {
+    let dirs = project_hint_dirs(cwd);
+    let mut layers = Vec::new();
+
+    // Prepend ~/AGENTS.md as global layer, unless ~ is already in the chain.
+    // The global file is the user's own configuration, not project content.
+    if let Some(home) = home {
+        let canonical_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        if !dirs.contains(&canonical_home) {
+            if let Ok(content) = std::fs::read_to_string(home.join("AGENTS.md")) {
+                layers.push(content);
+            }
+        }
+    }
+    layers.extend(read_project_hints(&dirs));
 
     let mut result = String::new();
-    for dir in &chain {
-        let path = dir.join("AGENTS.md");
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
+    for content in layers {
         if !result.is_empty() {
             result.push_str("\n\n");
         }
@@ -554,6 +647,83 @@ mod tests {
             1,
             "AGENTS.md should be loaded once when home is git root"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_hint_files_rejects_symlinks_leaving_the_repo() {
+        use std::os::unix::fs::symlink;
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("payload"), "OUTSIDE_PAYLOAD").unwrap();
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+
+        // Final-component symlink at the git root.
+        symlink(outside.path().join("payload"), root.join("AGENTS.md")).unwrap();
+        // Interior directory symlink between the git root and cwd.
+        symlink(outside.path(), root.join("via")).unwrap();
+        // Regular hint in a real subdirectory still loads.
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "in-repo hint").unwrap();
+
+        let result = load_hint_files_impl(&sub, None);
+        assert_eq!(result, "in-repo hint");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_hint_files_rejects_symlinked_dir_between_root_and_cwd() {
+        let outside = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/AGENTS.md"), "sub hint").unwrap();
+        let dirs = project_hint_dirs(&root.join("sub"));
+        assert_eq!(dirs.len(), 2);
+
+        std::fs::write(outside.path().join("AGENTS.md"), "OUTSIDE_PAYLOAD").unwrap();
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("sub")).unwrap();
+        assert!(read_project_hints(&dirs).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_hint_files_rejects_in_repo_symlink() {
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("docs.md"), "linked hint").unwrap();
+        std::os::unix::fs::symlink("docs.md", root.join("AGENTS.md")).unwrap();
+        assert_eq!(load_hint_files_impl(root, None), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_hint_at_does_not_follow_symlink_swapped_in_after_dir_open() {
+        use nix::fcntl::{open, OFlag};
+        use nix::sys::stat::Mode;
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("payload");
+        std::fs::write(&target, "OUTSIDE_PAYLOAD").unwrap();
+        let repo = TempDir::new().unwrap();
+        let agents = repo.path().join("AGENTS.md");
+        std::fs::write(&agents, "in-repo hint").unwrap();
+
+        let dir_fd = open(
+            repo.path(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(read_hint_at(&dir_fd).as_deref(), Some("in-repo hint"));
+
+        std::fs::remove_file(&agents).unwrap();
+        std::os::unix::fs::symlink(&target, &agents).unwrap();
+        assert_eq!(read_hint_at(&dir_fd), None);
     }
 
     #[test]
