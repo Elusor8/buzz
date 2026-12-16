@@ -670,10 +670,6 @@ pub async fn dispatch_action(
 
         Delay { duration } => {
             let secs = parse_duration_secs(duration)?;
-            // Cap delay at 270 seconds (4.5 minutes) — must be less than default_timeout_secs (300s)
-            // to avoid non-deterministic StepTimeout. Long delays (hours/days)
-            // should use the scheduled resume pattern (future work: WF-09).
-            const MAX_DELAY_SECS: u64 = 270;
             if secs > MAX_DELAY_SECS {
                 return Err(WorkflowError::InvalidDefinition(format!(
                     "delay exceeds maximum of {MAX_DELAY_SECS} seconds (got {secs}s); \
@@ -688,6 +684,18 @@ pub async fn dispatch_action(
         }
     }
 }
+
+/// Maximum duration of a single `delay` step, in seconds. Must be less than
+/// `default_timeout_secs` (300s) to avoid a non-deterministic `StepTimeout`.
+/// Long delays (hours/days) should use the scheduled resume pattern (future
+/// work: WF-09).
+pub const MAX_DELAY_SECS: u64 = 270;
+
+/// Maximum combined duration of all `delay` steps executed by one run, in
+/// seconds. Delays hold the run's execution slot, so without a combined cap a
+/// definition could chain many maximum-length delays and occupy a slot for as
+/// long as the definition body allows.
+pub const MAX_TOTAL_DELAY_SECS: u64 = 270;
 
 /// Generate a cryptographically random approval token.
 ///
@@ -964,9 +972,11 @@ pub struct ExecutionResult {
 ///
 /// Returns `ExecutionResult` with `approval_token = None` on normal completion.
 ///
-/// Enforces `engine.config.max_concurrent` via a semaphore — returns
-/// [`WorkflowError::CapacityExceeded`] immediately if all permits are taken.
-/// Transitions the run to `Running` after acquiring a permit.
+/// Enforces `engine.config.max_concurrent` per community via a semaphore —
+/// returns [`WorkflowError::CapacityExceeded`] immediately if all of
+/// `community_id`'s permits are taken. Transitions the run to `Running` after
+/// acquiring a permit. The run fails with [`WorkflowError::RunTimeout`] once it
+/// exceeds `engine.config.max_run_secs`.
 pub async fn execute_run(
     engine: &WorkflowEngine,
     community_id: CommunityId,
@@ -975,12 +985,9 @@ pub async fn execute_run(
     trigger_ctx: &TriggerContext,
 ) -> Result<ExecutionResult, (WorkflowError, crate::error::PartialProgress)> {
     // Fail fast if all concurrency permits are in use — no queuing.
-    let _permit = engine.run_semaphore.try_acquire().map_err(|_| {
-        (
-            WorkflowError::CapacityExceeded,
-            crate::error::PartialProgress::default(),
-        )
-    })?;
+    let _permit = engine
+        .try_acquire_run_slot(community_id)
+        .map_err(|e| (e, crate::error::PartialProgress::default()))?;
 
     engine
         .db
@@ -1000,14 +1007,15 @@ pub async fn execute_run(
             )
         })?;
 
-    execute_steps(engine, community_id, run_id, def, trigger_ctx, 0, None).await
+    execute_steps_with_deadline(engine, community_id, run_id, def, trigger_ctx, 0, None).await
 }
 
 /// Resume execution from a specific step index (used for approval resume).
 ///
-/// Acquires a concurrency permit from `engine.run_semaphore` before executing —
-/// returns [`WorkflowError::CapacityExceeded`] immediately if all permits are
-/// taken.
+/// Acquires a concurrency permit from `community_id`'s pool before executing —
+/// returns [`WorkflowError::CapacityExceeded`] immediately if all of that
+/// community's permits are taken. The run fails with
+/// [`WorkflowError::RunTimeout`] once it exceeds `engine.config.max_run_secs`.
 ///
 /// Transitions the run to `Running` after acquiring a permit, so that
 /// approval-resumed runs correctly reflect their active state.
@@ -1025,12 +1033,9 @@ pub async fn execute_from_step(
     initial_outputs: Option<HashMap<String, JsonValue>>,
 ) -> Result<ExecutionResult, (WorkflowError, crate::error::PartialProgress)> {
     // Fail fast if all concurrency permits are in use — no queuing.
-    let _permit = engine.run_semaphore.try_acquire().map_err(|_| {
-        (
-            WorkflowError::CapacityExceeded,
-            crate::error::PartialProgress::default(),
-        )
-    })?;
+    let _permit = engine
+        .try_acquire_run_slot(community_id)
+        .map_err(|e| (e, crate::error::PartialProgress::default()))?;
 
     // Mark run as Running now that we have a permit (resume from approval).
     // Preserve the existing execution trace from pre-approval steps.
@@ -1062,7 +1067,7 @@ pub async fn execute_from_step(
             )
         })?;
 
-    execute_steps(
+    execute_steps_with_deadline(
         engine,
         community_id,
         run_id,
@@ -1072,6 +1077,48 @@ pub async fn execute_from_step(
         initial_outputs,
     )
     .await
+}
+
+/// Internal: [`execute_steps`] bounded by `engine.config.max_run_secs`, so a
+/// run cannot hold its execution slot indefinitely by chaining slow steps.
+async fn execute_steps_with_deadline(
+    engine: &WorkflowEngine,
+    community_id: CommunityId,
+    run_id: Uuid,
+    def: &WorkflowDef,
+    trigger_ctx: &TriggerContext,
+    start_index: usize,
+    initial_outputs: Option<HashMap<String, JsonValue>>,
+) -> Result<ExecutionResult, (WorkflowError, crate::error::PartialProgress)> {
+    let max_run_secs = engine.config.max_run_secs.max(1);
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(max_run_secs),
+        execute_steps(
+            engine,
+            community_id,
+            run_id,
+            def,
+            trigger_ctx,
+            start_index,
+            initial_outputs,
+        ),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_elapsed) => {
+            warn!(run_id = %run_id, "Workflow run exceeded {max_run_secs}s — aborting");
+            Err((
+                WorkflowError::RunTimeout {
+                    timeout_secs: max_run_secs,
+                },
+                crate::error::PartialProgress {
+                    step_index: start_index,
+                    trace: Vec::new(),
+                },
+            ))
+        }
+    }
 }
 
 /// Internal: execute workflow steps starting from `start_index`, without
@@ -1091,6 +1138,7 @@ async fn execute_steps(
 ) -> Result<ExecutionResult, (WorkflowError, crate::error::PartialProgress)> {
     let mut step_outputs: HashMap<String, JsonValue> = initial_outputs.unwrap_or_default();
     let mut trace: Vec<JsonValue> = Vec::new();
+    let mut total_delay_secs: u64 = 0;
 
     for (i, step) in def.steps.iter().enumerate() {
         if i < start_index {
@@ -1132,6 +1180,31 @@ async fn execute_steps(
                 return Err((e, progress));
             }
         };
+
+        if let ActionDef::Delay { duration } = &resolved_action {
+            let budget = parse_duration_secs(duration)
+                .map(|secs| total_delay_secs.saturating_add(secs))
+                .and_then(|total| {
+                    if total > MAX_TOTAL_DELAY_SECS {
+                        Err(WorkflowError::InvalidDefinition(format!(
+                            "delay steps exceed the combined maximum of \
+                             {MAX_TOTAL_DELAY_SECS} seconds per run"
+                        )))
+                    } else {
+                        Ok(total)
+                    }
+                });
+            match budget {
+                Ok(total) => total_delay_secs = total,
+                Err(e) => {
+                    let progress = crate::error::PartialProgress {
+                        step_index: i,
+                        trace,
+                    };
+                    return Err((e, progress));
+                }
+            }
+        }
 
         let timeout_secs = step
             .timeout_secs

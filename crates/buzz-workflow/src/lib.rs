@@ -50,16 +50,21 @@ use buzz_db::workflow::RunStatus;
 use buzz_db::Db;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 /// Runtime configuration for the workflow engine.
 #[derive(Clone, Debug)]
 pub struct WorkflowConfig {
-    /// Maximum number of concurrently executing workflow runs. Default: 100.
+    /// Maximum number of concurrently executing workflow runs per community.
+    /// Default: 100. Each community has its own pool so one community's runs
+    /// cannot starve another's.
     pub max_concurrent: usize,
     /// Default per-step timeout in seconds. Default: 300 (5 minutes).
     pub default_timeout_secs: u64,
+    /// Wall-clock limit for a whole run, in seconds, after which the run fails
+    /// and releases its execution slot. Default: 600 (10 minutes).
+    pub max_run_secs: u64,
 }
 
 impl Default for WorkflowConfig {
@@ -67,16 +72,20 @@ impl Default for WorkflowConfig {
         Self {
             max_concurrent: 100,
             default_timeout_secs: 300,
+            max_run_secs: 600,
         }
     }
 }
 
-/// The workflow engine. Clone is cheap (Arc-backed DB pool + semaphore).
+/// The workflow engine. Clone is cheap (Arc-backed DB pool + semaphores).
 pub struct WorkflowEngine {
     pub(crate) db: Db,
     pub(crate) config: WorkflowConfig,
-    /// Semaphore enforcing `config.max_concurrent` simultaneous workflow runs.
-    pub(crate) run_semaphore: Arc<Semaphore>,
+    /// Per-community semaphores enforcing `config.max_concurrent` simultaneous
+    /// workflow runs within each community. A process-wide pool would let one
+    /// community's long-running runs (e.g. delay chains) exhaust capacity for
+    /// every other community on the relay.
+    pub(crate) run_semaphores: DashMap<CommunityId, Arc<Semaphore>>,
     /// Last-fired timestamps for interval-triggered workflows, keyed by
     /// `(community_id, workflow_id)`. The same workflow UUID can exist in two
     /// communities (the PK is `(community_id, id)`); keying by bare id would let
@@ -107,12 +116,10 @@ pub struct WorkflowEngine {
 impl WorkflowEngine {
     /// Create a new `WorkflowEngine`.
     pub fn new(db: Db, config: WorkflowConfig) -> Self {
-        let permits = config.max_concurrent.max(1);
-        let run_semaphore = Arc::new(Semaphore::new(permits));
         Self {
             db,
             config,
-            run_semaphore,
+            run_semaphores: DashMap::new(),
             last_fired: DashMap::new(),
             action_sink: OnceLock::new(),
             workflow_cache: moka::sync::Cache::builder()
@@ -120,6 +127,26 @@ impl WorkflowEngine {
                 .time_to_live(std::time::Duration::from_secs(10))
                 .build(),
         }
+    }
+
+    /// Try to take an execution slot in `community_id`'s pool without waiting.
+    ///
+    /// Returns [`WorkflowError::CapacityExceeded`] when that community already
+    /// has `config.max_concurrent` runs in flight. Other communities' pools are
+    /// unaffected. The slot is released when the returned permit is dropped.
+    pub(crate) fn try_acquire_run_slot(
+        &self,
+        community_id: CommunityId,
+    ) -> Result<OwnedSemaphorePermit, WorkflowError> {
+        let semaphore = Arc::clone(
+            self.run_semaphores
+                .entry(community_id)
+                .or_insert_with(|| Arc::new(Semaphore::new(self.config.max_concurrent.max(1))))
+                .value(),
+        );
+        semaphore
+            .try_acquire_owned()
+            .map_err(|_| WorkflowError::CapacityExceeded)
     }
 
     /// Drop the cached enabled-workflow list for a channel.
@@ -1322,6 +1349,7 @@ mod tests {
         let cfg = WorkflowConfig::default();
         assert_eq!(cfg.max_concurrent, 100);
         assert_eq!(cfg.default_timeout_secs, 300);
+        assert_eq!(cfg.max_run_secs, 600);
     }
 
     #[test]
@@ -1505,6 +1533,7 @@ steps:
         let cfg = WorkflowConfig {
             max_concurrent: 50,
             default_timeout_secs: 600,
+            max_run_secs: 900,
         };
         assert_eq!(cfg.max_concurrent, 50);
         assert_eq!(cfg.default_timeout_secs, 600);
@@ -1900,5 +1929,100 @@ steps:
             1,
             "channel owner's call_webhook workflow fires"
         );
+    }
+
+    /// Exhausting one community's execution slots must leave every other
+    /// community's pool untouched.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn run_slots_are_isolated_per_community() {
+        let db = setup_db().await;
+        let engine = WorkflowEngine::new(
+            db,
+            WorkflowConfig {
+                max_concurrent: 3,
+                ..WorkflowConfig::default()
+            },
+        );
+        let busy = CommunityId::from_uuid(Uuid::new_v4());
+        let other = CommunityId::from_uuid(Uuid::new_v4());
+
+        let held: Vec<_> = (0..3)
+            .map(|_| engine.try_acquire_run_slot(busy).expect("slot in own pool"))
+            .collect();
+        assert!(matches!(
+            engine.try_acquire_run_slot(busy),
+            Err(WorkflowError::CapacityExceeded)
+        ));
+        let other_slots: Vec<_> = (0..3)
+            .map(|_| {
+                engine
+                    .try_acquire_run_slot(other)
+                    .expect("other community keeps its full pool")
+            })
+            .collect();
+        assert_eq!(other_slots.len(), 3);
+
+        drop(held);
+        let _reused = engine
+            .try_acquire_run_slot(busy)
+            .expect("released slots are reusable");
+    }
+
+    /// A run that outlives `max_run_secs` fails and releases its slot.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn run_deadline_releases_slot() {
+        let db = setup_db().await;
+        let creator = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let member = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let (community, channel_id) = setup_channel(&db, &creator, &member).await;
+        let yaml = "name: slow\ntrigger:\n  on: webhook\nsteps:\n  - id: wait\n    action: delay\n    duration: 30s\n";
+        let (def, json) = WorkflowEngine::parse_yaml(yaml).expect("parse");
+        let workflow_id = db
+            .create_workflow(
+                community,
+                Some(channel_id),
+                &member,
+                "slow",
+                &json,
+                &[0u8; 32],
+            )
+            .await
+            .expect("create workflow");
+        let run_id = db
+            .create_workflow_run(community, workflow_id, None, None)
+            .await
+            .expect("create run");
+        let engine = WorkflowEngine::new(
+            db,
+            WorkflowConfig {
+                max_concurrent: 1,
+                max_run_secs: 1,
+                ..WorkflowConfig::default()
+            },
+        );
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor::execute_from_step(
+                &engine,
+                community,
+                run_id,
+                &def,
+                &executor::TriggerContext::default(),
+                0,
+                None,
+            ),
+        )
+        .await
+        .expect("deadline must end the run well before its delay");
+        assert!(matches!(
+            result,
+            Err((WorkflowError::RunTimeout { timeout_secs: 1 }, _))
+        ));
+        let _released = engine
+            .try_acquire_run_slot(community)
+            .expect("slot released after deadline");
     }
 }
