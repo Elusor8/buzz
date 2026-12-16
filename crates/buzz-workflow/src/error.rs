@@ -42,6 +42,13 @@ pub enum WorkflowError {
         timeout_secs: u64,
     },
 
+    /// The whole run exceeded the engine's wall-clock limit.
+    #[error("run timed out after {timeout_secs}s")]
+    RunTimeout {
+        /// The run time limit in seconds.
+        timeout_secs: u64,
+    },
+
     /// An outbound webhook call failed.
     #[error("webhook error: {0}")]
     WebhookError(String),
