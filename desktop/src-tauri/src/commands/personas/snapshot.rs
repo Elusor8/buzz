@@ -448,6 +448,8 @@ pub async fn encode_agent_snapshot_for_send(
 #[cfg(test)]
 mod fidelity_tests;
 #[cfg(test)]
+mod import_access_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
