@@ -14,6 +14,7 @@ import '../auth/auth.dart';
 import 'nostr_models.dart';
 import 'relay_client.dart';
 import 'relay_closed_policy.dart';
+import 'relay_event_verification.dart';
 import 'relay_provider.dart';
 import 'relay_rate_limit_gate.dart';
 import 'relay_socket.dart';
@@ -196,8 +197,9 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     if (decoded is! List) {
       throw const FormatException('relay returned malformed query response');
     }
+    final List<NostrEvent> parsed;
     try {
-      return [
+      parsed = [
         for (final eventJson in decoded)
           if (eventJson is Map<String, dynamic>)
             NostrEvent.fromJson(eventJson)
@@ -208,6 +210,14 @@ class RelaySessionNotifier extends Notifier<SessionState> {
       if (error is FormatException) rethrow;
       throw FormatException('relay returned malformed query event: $error');
     }
+    final verified = parsed.where(isAuthenticNostrEvent).toList();
+    if (verified.length != parsed.length) {
+      debugPrint(
+        '[RelaySession] dropped ${parsed.length - verified.length} '
+        'unverifiable query event(s)',
+      );
+    }
+    return verified;
   }
 
   void _activateRateLimitGateFromHttpError(String body) {
@@ -605,8 +615,11 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   void _handleEvent(List<dynamic> data) {
     if (data.length < 3) return;
     final subId = data[1] as String;
-    final eventJson = data[2] as Map<String, dynamic>;
-    final event = NostrEvent.fromJson(eventJson);
+    final event = parseVerifiedRelayEvent(data[2]);
+    if (event == null) {
+      debugPrint('[RelaySession] dropped unverifiable event on $subId');
+      return;
+    }
 
     // History subscriptions accumulate immediately.
     final historySub = _historySubscriptions[subId];
