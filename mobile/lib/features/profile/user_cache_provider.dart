@@ -59,20 +59,34 @@ class UserCacheNotifier extends Notifier<Map<String, UserProfile>> {
 
     try {
       final session = ref.read(relaySessionProvider.notifier);
-      final events = await session.fetchHistory(
-        NostrFilters.profilesBatch(pubkeys),
-      );
+      final verifier = ref.read(nip05VerifierProvider);
+      // The batch serves every widget that asked for a profile, so it is not
+      // bound to the zone of whichever caller scheduled it.
+      final (profiles, handles) = await Zone.root.run(() async {
+        final events = await session.fetchHistory(
+          NostrFilters.profilesBatch(pubkeys),
+        );
+        final profiles = [
+          for (final event in events)
+            (event: event, data: ProfileData.fromEvent(event)),
+        ];
+        final handles = await Future.wait(
+          profiles.map((profile) => verifier.verifyProfile(profile.data)),
+        );
+        return (profiles, handles);
+      });
+      if (!ref.mounted) return;
 
       final updated = Map<String, UserProfile>.from(state);
-      for (final event in events) {
-        final data = ProfileData.fromEvent(event);
+      for (var i = 0; i < profiles.length; i++) {
+        final (:event, :data) = profiles[i];
         final pk = data.pubkey.toLowerCase();
         updated[pk] = UserProfile(
           pubkey: pk,
           displayName: data.displayName,
           avatarUrl: data.avatarUrl,
           about: data.about,
-          nip05Handle: data.nip05,
+          nip05Handle: handles[i],
           ownerPubkey: verifiedOaOwnerPubkey(event.tags, event.pubkey),
         );
       }

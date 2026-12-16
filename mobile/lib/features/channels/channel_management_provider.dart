@@ -223,8 +223,14 @@ List<String> relayMemberPubkeysFromEvents(List<NostrEvent> events) {
 }
 
 /// Converts kind:0 events into a deduplicated, alphabetized people directory.
+///
+/// Only handles in [verifiedNip05ByPubkey] (see [Nip05Verifier]) are shown;
+/// the self-asserted `nip05` in the event content is ignored.
 @visibleForTesting
-List<DirectoryUser> directoryUsersFromProfileEvents(List<NostrEvent> events) {
+List<DirectoryUser> directoryUsersFromProfileEvents(
+  List<NostrEvent> events, {
+  Map<String, String> verifiedNip05ByPubkey = const {},
+}) {
   final latestByPubkey = <String, NostrEvent>{};
   for (final event in events) {
     if (event.kind != 0) {
@@ -244,7 +250,7 @@ List<DirectoryUser> directoryUsersFromProfileEvents(List<NostrEvent> events) {
           pubkey: profile.pubkey.toLowerCase(),
           displayName: profile.displayName,
           avatarUrl: profile.avatarUrl,
-          nip05Handle: profile.nip05,
+          nip05Handle: verifiedNip05ByPubkey[profile.pubkey.toLowerCase()],
         ),
   ]..sort((a, b) {
     final labelComparison = a.label.toLowerCase().compareTo(
@@ -254,6 +260,28 @@ List<DirectoryUser> directoryUsersFromProfileEvents(List<NostrEvent> events) {
         ? labelComparison
         : a.pubkey.compareTo(b.pubkey);
   });
+}
+
+Future<List<DirectoryUser>> _verifiedDirectoryUsers(
+  List<NostrEvent> events,
+  Nip05Verifier verifier,
+) async {
+  final latestByPubkey = <String, NostrEvent>{};
+  for (final event in events) {
+    if (event.kind != 0) continue;
+    final pubkey = event.pubkey.toLowerCase();
+    final current = latestByPubkey[pubkey];
+    if (current == null || event.createdAt > current.createdAt) {
+      latestByPubkey[pubkey] = event;
+    }
+  }
+  final verified = await verifier.verifyProfiles(
+    latestByPubkey.values.map(ProfileData.fromEvent),
+  );
+  return directoryUsersFromProfileEvents(
+    events,
+    verifiedNip05ByPubkey: verified,
+  );
 }
 
 /// People and agents discoverable on the active relay.
@@ -276,11 +304,12 @@ final relayDirectoryUsersProvider =
       // Rebuild whenever the active relay/community configuration changes.
       ref.watch(relayConfigProvider);
       final session = ref.watch(relaySessionProvider.notifier);
+      final verifier = ref.watch(nip05VerifierProvider);
       final currentPubkey = ref.watch(currentPubkeyProvider)?.toLowerCase();
       final directoryEvents = await session.queryRelay([
         const NostrFilter(kinds: [0], limit: 50, extensions: {'page': 1}),
       ]);
-      var users = directoryUsersFromProfileEvents(directoryEvents);
+      var users = await _verifiedDirectoryUsers(directoryEvents, verifier);
       if (users.isNotEmpty) {
         return users
             .where((user) => user.pubkey.toLowerCase() != currentPubkey)
@@ -304,6 +333,9 @@ final relayDirectoryUsersProvider =
         for (final event in profileEvents)
           event.pubkey.toLowerCase(): ProfileData.fromEvent(event),
       };
+      final verifiedHandles = await verifier.verifyProfiles(
+        profilesByPubkey.values,
+      );
       users =
           [
             for (final pubkey in memberPubkeys)
@@ -312,7 +344,7 @@ final relayDirectoryUsersProvider =
                   pubkey: pubkey,
                   displayName: profile.displayName,
                   avatarUrl: profile.avatarUrl,
-                  nip05Handle: profile.nip05,
+                  nip05Handle: verifiedHandles[pubkey],
                 )
               else
                 DirectoryUser(pubkey: pubkey),
@@ -353,13 +385,15 @@ final relayDirectorySearchProvider = FutureProvider.autoDispose
       // Rebuild whenever the active relay/community configuration changes.
       ref.watch(relayConfigProvider);
       final session = ref.watch(relaySessionProvider.notifier);
+      final verifier = ref.watch(nip05VerifierProvider);
       final currentPubkey = ref.watch(currentPubkeyProvider)?.toLowerCase();
       final events = await session.queryRelay([
         NostrFilters.searchUsers(trimmed, limit: 50),
       ]);
-      return directoryUsersFromProfileEvents(
-        events,
-      ).where((user) => user.pubkey.toLowerCase() != currentPubkey).toList();
+      final users = await _verifiedDirectoryUsers(events, verifier);
+      return users
+          .where((user) => user.pubkey.toLowerCase() != currentPubkey)
+          .toList();
     });
 
 /// Build [ChannelDetails] from a kind:39000 metadata event.
@@ -702,7 +736,11 @@ class ChannelActions {
     final events = await _session.queryRelay([
       NostrFilters.searchUsers(trimmed, limit: limit),
     ]);
-    return directoryUsersFromProfileEvents(events)
+    final users = await _verifiedDirectoryUsers(
+      events,
+      _ref.read(nip05VerifierProvider),
+    );
+    return users
         .where(
           (user) =>
               _currentPubkey == null ||

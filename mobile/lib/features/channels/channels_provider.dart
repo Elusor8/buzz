@@ -197,14 +197,18 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       final profileEvents = await session.fetchHistory(
         NostrFilters.profilesBatch(dmParticipants.toList()),
       );
-      for (final event in profileEvents) {
-        if (event.kind != 0) continue;
-        final profile = ProfileData.fromEvent(event);
+      final profiles = [
+        for (final event in profileEvents)
+          if (event.kind == 0) ProfileData.fromEvent(event),
+      ];
+      final verifiedHandles = await ref
+          .read(nip05VerifierProvider)
+          .verifyProfiles(profiles);
+      for (final profile in profiles) {
         final label = profile.displayName?.trim().isNotEmpty == true
             ? profile.displayName!.trim()
-            : profile.nip05?.trim().isNotEmpty == true
-            ? profile.nip05!.trim()
-            : shortPubkey(profile.pubkey);
+            : verifiedHandles[profile.pubkey.toLowerCase()] ??
+                  shortPubkey(profile.pubkey);
         displayNames[profile.pubkey.toLowerCase()] = label;
       }
     }
@@ -582,6 +586,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       await Future.wait(futures.sublist(i, min(i + batchSize, futures.length)));
     }
 
+    if (!ref.mounted) return;
     state = state.whenData((channels) => List<Channel>.of(channels));
   }
 
