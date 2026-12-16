@@ -171,6 +171,10 @@ with a TypeScript lookup table or an id comparison in a component.
    `getAgentAccessOwnerOnly()` is true, every managed agent's access control is
    locked to owner-only, including provider-backed agents. A provider backend
    does not prove remote execution and must never create a policy carve-out.
+   **Access is never inherited from a catalog publisher.** Another member's
+   catalog entry is projected, shown, and added as owner-only, and
+   `create_persona` pins any copy carrying `catalog_source` to owner-only;
+   only the runner's own later edit can widen it.
 
 ## The tests that enforce this
 

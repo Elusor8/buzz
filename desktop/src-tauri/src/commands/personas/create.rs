@@ -7,8 +7,8 @@ use uuid::Uuid;
 use crate::{
     app_state::AppState,
     managed_agents::{
-        apply_persona_behavior, load_personas, save_personas, try_regenerate_nest, AgentDefinition,
-        CatalogSource, CreatePersonaRequest,
+        apply_persona_behavior, load_personas, restrict_catalog_copy_access, save_personas,
+        try_regenerate_nest, AgentDefinition, CatalogSource, CreatePersonaRequest,
     },
     util::now_iso,
 };
@@ -74,6 +74,7 @@ pub async fn create_persona(
             updated_at: now,
         };
         apply_persona_behavior(&mut persona, input.behavior)?;
+        restrict_catalog_copy_access(&mut persona);
         personas.push(persona.clone());
         save_personas(&app, &personas)?;
         retain_persona_pending(&app, &state, &persona);

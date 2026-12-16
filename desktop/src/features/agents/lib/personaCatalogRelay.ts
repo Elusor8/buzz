@@ -309,7 +309,9 @@ function publicationToPersona(
     shared: true,
     sourceTeam: null,
     envVars: {},
-    respondTo: publication.agent.respondTo,
+    // Who may instruct an agent is the runner's decision, never the
+    // publisher's: a foreign entry is always presented and added owner-only.
+    respondTo: isOwn ? publication.agent.respondTo : "owner-only",
     respondToAllowlist: [],
     parallelism: publication.agent.parallelism,
     createdAt: timestamp,
