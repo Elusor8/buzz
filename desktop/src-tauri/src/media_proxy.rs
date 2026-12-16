@@ -22,7 +22,6 @@ const MAX_PROXY_RESPONSE: u64 = 20 * 1024 * 1024;
 
 #[derive(Clone)]
 struct ProxyState {
-    client: reqwest::Client,
     app_handle: tauri::AppHandle,
 }
 
@@ -52,13 +51,16 @@ async fn proxy_handler(AxumState(state): AxumState<ProxyState>, req: Request) ->
 
     let has_range = req.headers().contains_key("range");
 
-    let mut upstream = state
-        .client
+    // No-redirect client: the relay must not be able to point this request
+    // (and the media token on it) at another URL with a 3xx.
+    let mut upstream = app_state
+        .media_fetch_client
         .get(&upstream_url)
         .timeout(std::time::Duration::from_secs(120));
 
-    // `upstream_url` is always `{relay base}{path}`, so the token can't reach
-    // a third-party origin (mint_media_get_auth safety contract).
+    // `upstream_url` is always `{relay base}{path}` and redirects are never
+    // followed, so the token can't reach any other URL (mint_media_get_auth
+    // safety contract).
     if let Some(auth) = mint_media_get_auth(&app_state, &base_url) {
         upstream = upstream.header("authorization", auth);
     }
@@ -75,6 +77,9 @@ async fn proxy_handler(AxumState(state): AxumState<ProxyState>, req: Request) ->
             return (StatusCode::BAD_GATEWAY, "upstream request failed").into_response();
         }
     };
+    if resp.status().is_redirection() {
+        return (StatusCode::BAD_GATEWAY, "upstream redirect refused").into_response();
+    }
 
     let status =
         StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -127,11 +132,12 @@ async fn proxy_handler(AxumState(state): AxumState<ProxyState>, req: Request) ->
 /// Spawn a localhost HTTP proxy that streams media via reqwest, avoiding the
 /// Tauri protocol handler's requirement to buffer the entire response into
 /// `Vec<u8>`. Returns the OS-assigned port.
-pub async fn spawn_media_proxy(http_client: reqwest::Client, app_handle: tauri::AppHandle) -> u16 {
-    let proxy_state = ProxyState {
-        client: http_client,
-        app_handle,
-    };
+///
+/// Upstream requests always use `AppState::media_fetch_client`, which never
+/// follows redirects; `_http_client` is ignored so a redirect-following
+/// client can't be substituted.
+pub async fn spawn_media_proxy(_http_client: reqwest::Client, app_handle: tauri::AppHandle) -> u16 {
+    let proxy_state = ProxyState { app_handle };
 
     let app = Router::new()
         .route("/media/{*path}", get(proxy_handler))
@@ -180,13 +186,16 @@ pub async fn handle_buzz_media(
     let upstream_url = format!("{base}{path_and_query}");
 
     // Forward Range header if present — enables video seeking through the proxy.
+    // No-redirect client: the relay must not be able to point this request
+    // (and the media token on it) at another URL with a 3xx.
     let mut upstream = state
-        .http_client
+        .media_fetch_client
         .get(&upstream_url)
         .timeout(std::time::Duration::from_secs(60));
 
-    // `upstream_url` is always `{relay base}{path}`, so the token can't reach
-    // a third-party origin (mint_media_get_auth safety contract).
+    // `upstream_url` is always `{relay base}{path}` and redirects are never
+    // followed, so the token can't reach any other URL (mint_media_get_auth
+    // safety contract).
     if let Some(auth) = mint_media_get_auth(&state, &base) {
         upstream = upstream.header("authorization", auth);
     }
@@ -200,6 +209,9 @@ pub async fn handle_buzz_media(
     let result = upstream.send().await;
 
     match result {
+        Ok(resp) if resp.status().is_redirection() => {
+            error_response(502, "upstream redirect refused")
+        }
         Ok(resp) => {
             let status = resp.status().as_u16();
             let content_type = resp

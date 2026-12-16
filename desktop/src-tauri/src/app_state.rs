@@ -24,7 +24,8 @@ pub struct AppState {
     pub(crate) identity_storage: AtomicU8,
     pub http_client: reqwest::Client,
     /// A no-redirect client for authenticated relay media fetches (download,
-    /// clipboard copy, snapshot, editor). Every caller pre-validates the URL
+    /// clipboard copy, snapshot, editor, the localhost media proxy, and the
+    /// `buzz-media` protocol handler). Every caller pre-validates the URL
     /// origin, but the app-wide `http_client` follows redirects by default, so
     /// a relay `/media/` URL returning a 3xx to an off-origin or private host
     /// would forward the minted media Authorization header across origins —

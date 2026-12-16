@@ -434,10 +434,11 @@ pub fn run() {
                 });
             }
 
-            // Start the localhost media streaming proxy. Uses the shared HTTP
-            // client so VPN tunnelling applies. The port is stored in AppState
-            // and exposed to the frontend via the `get_media_proxy_port` command.
-            let proxy_client = state.http_client.clone();
+            // Start the localhost media streaming proxy. Upstream fetches use
+            // the no-redirect `media_fetch_client` so VPN tunnelling applies
+            // and a relay 3xx can't redirect them. The port is stored in
+            // AppState and exposed to the frontend via `get_media_proxy_port`.
+            let proxy_client = state.media_fetch_client.clone();
             let proxy_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let port = media_proxy::spawn_media_proxy(proxy_client, proxy_handle.clone()).await;
