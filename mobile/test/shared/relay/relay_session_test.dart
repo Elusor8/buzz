@@ -1295,18 +1295,19 @@ class _FakeRelayConfigNotifier extends RelayConfigNotifier {
   RelayConfig build() => RelayConfig(baseUrl: _baseUrl, nsec: _nsec);
 }
 
+final _eventAuthor = nostr.Keys.generate();
+
 NostrEvent _event({int createdAt = 20}) {
-  return NostrEvent(
-    id: 'event-1',
-    pubkey: 'alice',
-    createdAt: createdAt,
+  final signed = nostr.Event.from(
     kind: EventKind.streamMessageV2,
+    content: 'hello',
     tags: [
       ['h', _channelId],
     ],
-    content: 'hello',
-    sig: 'sig',
+    secretKey: nostr.Nip19.decode(payload: _eventAuthor.nsec).data,
+    createdAt: createdAt,
   );
+  return NostrEvent.fromJson(signed.toMap());
 }
 
 const _visibleChannelId = '99999999-9999-4999-8999-999999999999';
