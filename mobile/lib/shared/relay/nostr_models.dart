@@ -259,6 +259,9 @@ class ProfileData {
   final String? displayName;
   final String? avatarUrl;
   final String? about;
+
+  /// A handle the community directory binds to [pubkey]. Never populated from
+  /// kind:0 content, whose `nip05` is an unverified self-signed claim.
   final String? nip05;
 
   const ProfileData({
@@ -281,7 +284,6 @@ class ProfileData {
           (meta['display_name'] as String?) ?? (meta['name'] as String?),
       avatarUrl: meta['picture'] as String?,
       about: meta['about'] as String?,
-      nip05: meta['nip05'] as String?,
     );
   }
 }

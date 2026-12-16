@@ -16,8 +16,8 @@ use crate::models::*;
 
 mod user_search;
 pub use user_search::{
-    list_user_search_results, rank_user_search_results, search_users_from_events,
-    user_search_result_from_event,
+    list_user_search_results, list_user_search_results_with_handles, rank_user_search_results,
+    rank_user_search_results_with_handles, search_users_from_events, user_search_result_from_event,
 };
 
 // ── Tag helpers ─────────────────────────────────────────────────────────────
@@ -280,10 +280,20 @@ pub fn channel_members_from_event(event: &Event) -> Result<ChannelMembersRespons
 
 // ── kind:0 (profile metadata) ───────────────────────────────────────────────
 
+/// Return the `nip05` handle a kind:0 event claims for itself.
+///
+/// This is a self-signed claim: any member can name any handle. Never display
+/// it without confirming the community directory binds it to `event.pubkey`.
+pub fn claimed_nip05(event: &Event) -> Option<String> {
+    let v: Value = serde_json::from_str(&event.content).ok()?;
+    v.get("nip05").and_then(Value::as_str).map(str::to_string)
+}
+
 /// Convert a kind:0 metadata event to [`ProfileInfo`].
 ///
 /// The event's `content` is a JSON object per NIP-01:
 /// `{"name":"...","display_name":"...","picture":"...","about":"...","nip05":"..."}`.
+/// `nip05_handle` is always `None` here; the claimed handle is unverified.
 pub fn profile_info_from_event(event: &Event) -> Result<ProfileInfo, String> {
     let v: Value = serde_json::from_str(&event.content)
         .map_err(|e| format!("kind:0 content is not valid JSON: {e}"))?;
@@ -295,14 +305,13 @@ pub fn profile_info_from_event(event: &Event) -> Result<ProfileInfo, String> {
         .map(str::to_string);
     let avatar_url = v.get("picture").and_then(Value::as_str).map(str::to_string);
     let about = v.get("about").and_then(Value::as_str).map(str::to_string);
-    let nip05_handle = v.get("nip05").and_then(Value::as_str).map(str::to_string);
 
     Ok(ProfileInfo {
         pubkey: event.pubkey.to_hex(),
         display_name,
         avatar_url,
         about,
-        nip05_handle,
+        nip05_handle: None,
         owner_pubkey: profile_valid_oa_owner_pubkey(event),
         has_profile_event: true,
     })
@@ -341,7 +350,7 @@ pub fn users_batch_from_events(
                 .map(str::to_string),
             name: v.get("name").and_then(Value::as_str).map(str::to_string),
             avatar_url: v.get("picture").and_then(Value::as_str).map(str::to_string),
-            nip05_handle: v.get("nip05").and_then(Value::as_str).map(str::to_string),
+            nip05_handle: None,
             is_agent: owner_pubkey.is_some(),
             owner_pubkey,
         };
@@ -769,7 +778,8 @@ mod tests {
         assert_eq!(p.display_name.as_deref(), Some("Alice"));
         assert_eq!(p.avatar_url.as_deref(), Some("http://x/a.png"));
         assert_eq!(p.about.as_deref(), Some("hi"));
-        assert_eq!(p.nip05_handle.as_deref(), Some("alice@x"));
+        assert_eq!(p.nip05_handle, None);
+        assert_eq!(claimed_nip05(&e).as_deref(), Some("alice@x"));
         assert_eq!(p.pubkey, e.pubkey.to_hex());
         assert!(p.owner_pubkey.is_none());
     }
