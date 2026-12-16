@@ -369,8 +369,9 @@ async fn acquire_channel_membership_lock(
 /// Add a member to a channel.
 ///
 /// Role enforcement:
-/// - Open channels: `invited_by` is optional; role is forced to `Member` regardless of
-///   what the caller passes — callers cannot self-assign elevated roles.
+/// - Open channels: `invited_by` is optional; callers cannot self-assign elevated
+///   roles. `Bot` requires an active owner/admin granter, or the target's recorded
+///   agent owner (not the target itself), unless the target is already a bot.
 /// - Private channels: requires an `invited_by` who is an active owner/admin, the channel
 ///   creator bootstrapping their own first membership, or the target adding themselves
 ///   (idempotent re-add — an active member's *role* still cannot change this way).
@@ -393,6 +394,16 @@ pub async fn add_member(
             pubkey.len()
         )));
     }
+
+    // Immutable (`set_agent_owner` is first-mint-wins) and must not be queried
+    // while holding the lock below (second pool connection), so resolve it
+    // before the transaction — same reasoning as `remove_member`.
+    let granter_is_agent_owner = match invited_by {
+        Some(inv) if role == MemberRole::Bot && inv != pubkey => {
+            crate::user::is_agent_owner(pool, community_id, pubkey, inv).await?
+        }
+        _ => false,
+    };
 
     let mut tx = pool.begin().await?;
 
@@ -450,6 +461,29 @@ pub async fn add_member(
                     ))
                 }
             }
+        } else if role == MemberRole::Bot {
+            // Clients present `bot` members as automated agents, so an open
+            // channel's "anyone may join" must not let anyone claim it. Only an
+            // active owner/admin, or the target's recorded agent owner adding
+            // that agent, may grant it. Re-adding an existing bot at `bot`
+            // stays idempotent.
+            let target_role = get_active_role_tx(&mut tx, community_id, channel_id, pubkey).await?;
+            let granter_role = match invited_by {
+                Some(inv) => get_active_role_tx(&mut tx, community_id, channel_id, inv).await?,
+                None => None,
+            };
+            let granter_elevated = granter_role
+                .and_then(|r| r.parse::<MemberRole>().ok())
+                .is_some_and(|r| r.is_elevated());
+            if target_role.as_deref() != Some("bot")
+                && !granter_elevated
+                && !granter_is_agent_owner
+            {
+                return Err(DbError::AccessDenied(
+                    "only owners/admins or the agent's owner may grant the bot role".to_string(),
+                ));
+            }
+            role
         } else {
             role
         }

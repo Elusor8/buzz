@@ -410,6 +410,29 @@ pub async fn validate_admin_event(
                 }
             }
 
+            // Clients present `bot` members as automated agents. Mirrors
+            // `add_member`: only an active owner/admin, or the target's
+            // recorded agent owner adding that agent, may grant it; a key can
+            // never grant it to itself. Re-adding an existing bot stays
+            // idempotent.
+            if requested_role == Some(buzz_db::channel::MemberRole::Bot)
+                && !actor_role.is_some_and(|r| r.is_elevated())
+                && !members
+                    .iter()
+                    .any(|m| m.pubkey == target_pubkey && m.role == "bot")
+            {
+                let actor_is_agent_owner = target_pubkey != actor_bytes
+                    && state
+                        .db
+                        .is_agent_owner(tenant.community(), &target_pubkey, &actor_bytes)
+                        .await?;
+                if !actor_is_agent_owner {
+                    return Err(anyhow::anyhow!(
+                        "only owners/admins or the agent's owner may grant the bot role"
+                    ));
+                }
+            }
+
             // Self-add: always allowed regardless of policy.
             if target_pubkey == actor_bytes {
                 return Ok(());
