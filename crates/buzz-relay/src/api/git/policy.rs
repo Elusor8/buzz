@@ -5,7 +5,9 @@
 //!
 //! 1. Validates HMAC signature + 30s TTL (fail-closed)
 //! 2. Resolves kind:30617 → protection rules
-//! 3. Grants owner authority to the repo key or its verified managed-agent owner
+//! 3. Grants owner authority to the repo key or its verified managed-agent owner,
+//!    but for a channel-bound repo only while the pusher (or, for the agent
+//!    owner, the announcing agent) is a current member of that channel
 //! 4. Otherwise resolves the pusher's channel role via buzz-channel binding
 //! 5. Promotes Bot → Member (bots in a channel push as members)
 //! 6. Calls `buzz_core::git_perms::evaluate_push()`
@@ -364,36 +366,53 @@ pub async fn hook_policy_check(
             }
         }
     };
-    let role = if is_repo_owner || is_managed_agent_owner {
-        MemberRole::Owner
-    } else {
-        match channel_id {
-            None => {
-                warn!(repo = %req.repo_id, "hook callback: no buzz-channel binding");
-                // Declared cross-component contract — see the const docs in
-                // buzz-core::git_perms for who consumes the token and why
-                // the body also repeats the legacy phrase.
-                return (StatusCode::FORBIDDEN, GIT_NO_CHANNEL_BINDING_BODY).into_response();
-            }
-            Some(ch_id) => {
-                match state
-                    .db
-                    .get_member_role(community, ch_id, &pusher_bytes)
-                    .await
-                {
-                    Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {
-                        Ok(role) => role,
-                        Err(_) => {
-                            error!(role = %role_str, "hook callback: unknown role");
-                            return (StatusCode::FORBIDDEN, "internal error").into_response();
-                        }
-                    },
-                    Ok(None) => {
+    let role = match channel_id {
+        // Never-bound announcement: there is no channel to check, so repo
+        // authority is the only grant.
+        None if is_repo_owner || is_managed_agent_owner => MemberRole::Owner,
+        None => {
+            warn!(repo = %req.repo_id, "hook callback: no buzz-channel binding");
+            // Declared cross-component contract — see the const docs in
+            // buzz-core::git_perms for who consumes the token and why
+            // the body also repeats the legacy phrase.
+            return (StatusCode::FORBIDDEN, GIT_NO_CHANNEL_BINDING_BODY).into_response();
+        }
+        Some(ch_id) => {
+            // Anyone can announce a repo into any channel id they know, and
+            // a member keeps their announcement after removal. Repo authority
+            // therefore only applies while the pusher — or, for a managed-agent
+            // owner, the announcing agent — is a current member of the bound
+            // channel, matching the read gate.
+            let pusher_role =
+                match current_member_role(&state, community, ch_id, &pusher_bytes).await {
+                    Ok(role) => role,
+                    Err(response) => return response,
+                };
+            if is_repo_owner {
+                match pusher_role {
+                    Some(_) => MemberRole::Owner,
+                    None => {
+                        warn!(repo = %req.repo_id, "hook callback: repo owner is not a member of the bound channel");
                         return (StatusCode::FORBIDDEN, "not a channel member").into_response();
                     }
-                    Err(e) => {
-                        error!(error = %e, "hook callback: role lookup failed");
-                        return (StatusCode::FORBIDDEN, "internal error").into_response();
+                }
+            } else if is_managed_agent_owner {
+                let agent_is_member = pusher_role.is_some()
+                    || match current_member_role(&state, community, ch_id, &owner_bytes).await {
+                        Ok(role) => role.is_some(),
+                        Err(response) => return response,
+                    };
+                if agent_is_member {
+                    MemberRole::Owner
+                } else {
+                    warn!(repo = %req.repo_id, "hook callback: neither agent owner nor agent is a member of the bound channel");
+                    return (StatusCode::FORBIDDEN, "not a channel member").into_response();
+                }
+            } else {
+                match pusher_role {
+                    Some(role) => role,
+                    None => {
+                        return (StatusCode::FORBIDDEN, "not a channel member").into_response();
                     }
                 }
             }
@@ -432,6 +451,37 @@ pub async fn hook_policy_check(
                 denials: denials.into_iter().map(DenialResponse::from).collect(),
             };
             (StatusCode::FORBIDDEN, Json(response)).into_response()
+        }
+    }
+}
+
+/// Current membership role of `pubkey` in `channel_id`, read at callback time.
+///
+/// `Ok(None)` means no active membership row. An unrecognized role or a DB
+/// error is returned as the fail-closed 403 response.
+#[allow(clippy::result_large_err)]
+async fn current_member_role(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    channel_id: Uuid,
+    pubkey: &[u8],
+) -> Result<Option<MemberRole>, Response> {
+    match state
+        .db
+        .get_member_role(community, channel_id, pubkey)
+        .await
+    {
+        Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {
+            Ok(role) => Ok(Some(role)),
+            Err(_) => {
+                error!(role = %role_str, "hook callback: unknown role");
+                Err((StatusCode::FORBIDDEN, "internal error").into_response())
+            }
+        },
+        Ok(None) => Ok(None),
+        Err(e) => {
+            error!(error = %e, "hook callback: role lookup failed");
+            Err((StatusCode::FORBIDDEN, "internal error").into_response())
         }
     }
 }
