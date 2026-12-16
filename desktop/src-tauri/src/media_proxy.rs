@@ -20,13 +20,24 @@ use crate::relay;
 /// requests for seeking, so this only catches edge cases.
 const MAX_PROXY_RESPONSE: u64 = 20 * 1024 * 1024;
 
-#[derive(Clone)]
-struct ProxyState {
+struct ProxyState<R: tauri::Runtime> {
     client: reqwest::Client,
-    app_handle: tauri::AppHandle,
+    app_handle: tauri::AppHandle<R>,
 }
 
-async fn proxy_handler(AxumState(state): AxumState<ProxyState>, req: Request) -> Response {
+impl<R: tauri::Runtime> Clone for ProxyState<R> {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            app_handle: self.app_handle.clone(),
+        }
+    }
+}
+
+async fn proxy_handler<R: tauri::Runtime>(
+    AxumState(state): AxumState<ProxyState<R>>,
+    req: Request,
+) -> Response {
     // Allow requests with no Origin (e.g. <video> element fetches) or from
     // the Tauri webview origin. Blocks cross-origin JS fetches from other
     // tabs/apps while letting HTML media resource loads through.
@@ -127,14 +138,17 @@ async fn proxy_handler(AxumState(state): AxumState<ProxyState>, req: Request) ->
 /// Spawn a localhost HTTP proxy that streams media via reqwest, avoiding the
 /// Tauri protocol handler's requirement to buffer the entire response into
 /// `Vec<u8>`. Returns the OS-assigned port.
-pub async fn spawn_media_proxy(http_client: reqwest::Client, app_handle: tauri::AppHandle) -> u16 {
+pub async fn spawn_media_proxy<R: tauri::Runtime>(
+    http_client: reqwest::Client,
+    app_handle: tauri::AppHandle<R>,
+) -> u16 {
     let proxy_state = ProxyState {
         client: http_client,
         app_handle,
     };
 
     let app = Router::new()
-        .route("/media/{*path}", get(proxy_handler))
+        .route("/media/{*path}", get(proxy_handler::<R>))
         .with_state(proxy_state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -155,8 +169,8 @@ pub async fn spawn_media_proxy(http_client: reqwest::Client, app_handle: tauri::
 /// WKWebView's networking stack bypasses the VPN tunnel, causing 403s from Cloudflare Access.
 /// This handler routes `buzz-media://localhost/{path}` through reqwest, which
 /// runs in the Tauri process and goes through the VPN.
-pub async fn handle_buzz_media(
-    app: &tauri::AppHandle,
+pub async fn handle_buzz_media<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     request: &http::Request<Vec<u8>>,
 ) -> http::Response<Vec<u8>> {
     use tauri::Manager;
@@ -294,6 +308,314 @@ pub async fn handle_buzz_media(
             }
         }
         Err(_) => error_response(502, "upstream request failed"),
+    }
+}
+
+#[cfg(test)]
+mod redirect_ssrf_tests {
+    //! The media proxy and the `buzz-media` protocol handler must not follow a
+    //! redirect chosen by the community relay. A redirect-following client
+    //! issues the next GET from the member's machine, including at a private
+    //! address, and returns that response to the chat view. A same-host
+    //! redirect keeps the minted media read token on the followed request.
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const TARGET_BODY: &str = "redirect-target-body";
+
+    struct Hit {
+        path: String,
+        had_authorization: bool,
+    }
+
+    struct Server {
+        addr: std::net::SocketAddr,
+        hits: Arc<Mutex<Vec<Hit>>>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn spawn_server<F>(respond: F) -> Server
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_task = Arc::clone(&hits);
+        let stop_task = Arc::clone(&stop);
+        let respond = Arc::new(respond);
+        let join = std::thread::spawn(move || {
+            while !stop_task.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 2048];
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                    if buf.len() > 65_536 {
+                                        break;
+                                    }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
+                                Err(_) => break,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        let path = text
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let had_authorization = text.lines().any(|line| {
+                            line.split_once(':')
+                                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                        });
+                        if let Ok(mut guard) = hits_task.lock() {
+                            guard.push(Hit {
+                                path: path.clone(),
+                                had_authorization,
+                            });
+                        }
+                        let response = respond(&path);
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Server {
+            addr,
+            hits,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect_to(location: &str) -> String {
+        http_response("302 Found", &format!("Location: {location}\r\n"), "")
+    }
+
+    fn target_ok() -> String {
+        http_response("200 OK", "Content-Type: text/plain\r\n", TARGET_BODY)
+    }
+
+    struct Harness {
+        app: tauri::App<tauri::test::MockRuntime>,
+        client: reqwest::Client,
+    }
+
+    fn harness(relay_url: &str) -> Harness {
+        let state = crate::app_state::build_app_state();
+        // Same client `setup` passes into `spawn_media_proxy` and that
+        // `handle_buzz_media` reads from `AppState`.
+        let client = state.http_client.clone();
+        *state.relay_url_override.lock().expect("relay override") = Some(relay_url.to_string());
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        Harness { app, client }
+    }
+
+    fn hits(server: &Server) -> Vec<Hit> {
+        server.hits.lock().expect("hits").drain(..).collect()
+    }
+
+    fn saw_authorized_media(recorded: &[Hit]) -> bool {
+        recorded
+            .iter()
+            .any(|hit| hit.path.starts_with("/media/") && hit.had_authorization)
+    }
+
+    fn token_left_media_path(recorded: &[Hit]) -> bool {
+        recorded
+            .iter()
+            .any(|hit| !hit.path.starts_with("/media/") && hit.had_authorization)
+    }
+
+    async fn viewer_get(url: &str) -> (u16, Vec<u8>) {
+        // The viewer's client must not follow a 3xx the proxy might return, so
+        // the assertion observes the proxy's own response.
+        let viewer = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("viewer client");
+        let response = viewer.get(url).send().await.expect("proxy request");
+        let status = response.status().as_u16();
+        let body = response.bytes().await.expect("proxy body").to_vec();
+        (status, body)
+    }
+
+    fn assert_target_not_fetched(body: &[u8], target: &Server) {
+        let fetched = hits(target);
+        assert!(
+            fetched.is_empty(),
+            "desktop fetched the relay-chosen redirect target at {}",
+            fetched
+                .iter()
+                .map(|hit| hit.path.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(
+            !body
+                .windows(TARGET_BODY.len())
+                .any(|window| window == TARGET_BODY.as_bytes()),
+            "desktop returned the redirect target body to the caller"
+        );
+    }
+
+    #[tokio::test]
+    async fn media_proxy_does_not_fetch_off_origin_redirect() {
+        let target = spawn_server(|_| target_ok());
+        let location = format!("http://{}/latest/meta-data/", target.addr);
+        let relay = spawn_server(move |_| redirect_to(&location));
+        let harness = harness(&format!("http://{}", relay.addr));
+        let port = spawn_media_proxy(harness.client, harness.app.handle().clone()).await;
+
+        let (_status, body) = viewer_get(&format!("http://127.0.0.1:{port}/media/blob.png")).await;
+
+        let relay_hits = hits(&relay);
+        assert!(
+            saw_authorized_media(&relay_hits),
+            "proxy did not request the relay media path with the media read token"
+        );
+        assert_target_not_fetched(&body, &target);
+    }
+
+    #[tokio::test]
+    async fn media_proxy_does_not_fetch_temporary_redirect() {
+        let target = spawn_server(|_| target_ok());
+        let location = format!("http://{}/latest/meta-data/", target.addr);
+        let relay = spawn_server(move |_| {
+            http_response(
+                "307 Temporary Redirect",
+                &format!("Location: {location}\r\n"),
+                "",
+            )
+        });
+        let harness = harness(&format!("http://{}", relay.addr));
+        let port = spawn_media_proxy(harness.client, harness.app.handle().clone()).await;
+
+        let (_status, body) = viewer_get(&format!("http://127.0.0.1:{port}/media/blob.png")).await;
+
+        assert!(
+            saw_authorized_media(&hits(&relay)),
+            "proxy did not request the relay media path with the media read token"
+        );
+        assert_target_not_fetched(&body, &target);
+    }
+
+    #[tokio::test]
+    async fn media_proxy_does_not_send_media_token_on_same_host_redirect() {
+        let relay = spawn_server(|path| {
+            if path.starts_with("/media/") {
+                // Filled in after bind via the request itself: same-host
+                // Location is relative so it stays on this listener.
+                redirect_to("/captured")
+            } else {
+                target_ok()
+            }
+        });
+        let harness = harness(&format!("http://{}", relay.addr));
+        let port = spawn_media_proxy(harness.client, harness.app.handle().clone()).await;
+
+        let _ = viewer_get(&format!("http://127.0.0.1:{port}/media/blob.png")).await;
+
+        let relay_hits = hits(&relay);
+        assert!(
+            saw_authorized_media(&relay_hits),
+            "proxy did not request the relay media path with the media read token"
+        );
+        assert!(
+            !token_left_media_path(&relay_hits),
+            "media read token was attached to a redirected request"
+        );
+    }
+
+    #[tokio::test]
+    async fn buzz_media_handler_does_not_fetch_off_origin_redirect() {
+        let target = spawn_server(|_| target_ok());
+        let location = format!("http://{}/latest/meta-data/", target.addr);
+        let relay = spawn_server(move |_| redirect_to(&location));
+        let harness = harness(&format!("http://{}", relay.addr));
+        let request = http::Request::builder()
+            .uri("/media/blob.png")
+            .body(Vec::new())
+            .expect("request");
+
+        let response = handle_buzz_media(harness.app.handle(), &request).await;
+
+        assert!(
+            saw_authorized_media(&hits(&relay)),
+            "buzz-media handler did not request the relay media path with the media read token"
+        );
+        assert_target_not_fetched(response.body(), &target);
+    }
+
+    #[tokio::test]
+    async fn buzz_media_handler_does_not_send_media_token_on_same_host_redirect() {
+        let relay = spawn_server(|path| {
+            if path.starts_with("/media/") {
+                redirect_to("/captured")
+            } else {
+                target_ok()
+            }
+        });
+        let harness = harness(&format!("http://{}", relay.addr));
+        let request = http::Request::builder()
+            .uri("/media/blob.png")
+            .body(Vec::new())
+            .expect("request");
+
+        let _response = handle_buzz_media(harness.app.handle(), &request).await;
+
+        let relay_hits = hits(&relay);
+        assert!(
+            saw_authorized_media(&relay_hits),
+            "buzz-media handler did not request the relay media path with the media read token"
+        );
+        assert!(
+            !token_left_media_path(&relay_hits),
+            "media read token was attached to a redirected request"
+        );
     }
 }
 
