@@ -1,5 +1,6 @@
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
+import '../../shared/crypto/nip_oa.dart';
 import '../../shared/relay/relay.dart';
 import '../profile/user_cache_provider.dart';
 import 'pulse_models.dart';
@@ -99,20 +100,40 @@ final contactListProvider = FutureProvider.family<List<ContactEntry>, String>((
 final agentPubkeysProvider = FutureProvider<List<String>>((ref) async {
   final session = ref.watch(relaySessionProvider.notifier);
 
-  // Primary source: kind:10100 agent profile events (each agent signs its own).
+  // Any member may publish kind:10100 (it carries their channel-add policy),
+  // so its signer is only a candidate and its tags are never trusted. A
+  // candidate counts as an agent only when its latest kind:0 profile carries
+  // a NIP-OA owner attestation that verifies against that same pubkey.
   final profileEvents = await session.fetchHistory(
     NostrFilters.agentProfiles(),
   );
+  final candidates = {
+    for (final event in profileEvents) event.pubkey.toLowerCase(),
+  };
   final pubkeys = <String>{};
-  for (final event in profileEvents) {
-    pubkeys.add(event.pubkey.toLowerCase());
-    final p = event.getTagValue('p');
-    if (p != null) pubkeys.add(p.toLowerCase());
+  if (candidates.isNotEmpty) {
+    final metadataEvents = await session.fetchHistory(
+      NostrFilters.profilesBatch(candidates.toList()),
+    );
+    final latestMetadata = <String, NostrEvent>{};
+    for (final event in metadataEvents) {
+      if (event.kind != 0) continue;
+      final pubkey = event.pubkey.toLowerCase();
+      if (!candidates.contains(pubkey)) continue;
+      final current = latestMetadata[pubkey];
+      if (current == null || event.createdAt > current.createdAt) {
+        latestMetadata[pubkey] = event;
+      }
+    }
+    for (final entry in latestMetadata.entries) {
+      if (verifiedOaOwnerPubkey(entry.value.tags, entry.key) != null) {
+        pubkeys.add(entry.key);
+      }
+    }
   }
 
-  // Fallback: relay membership list (kind:13534) — extract members with
-  // role "bot". This catches managed agents that may not have published
-  // a kind:10100 profile event yet.
+  // Relay membership list (kind:13534) — members with role "bot". This kind
+  // is relay-only, so clients cannot publish or forge it.
   final memberEvents = await session.fetchHistory(NostrFilters.relayMembers());
   if (memberEvents.isNotEmpty) {
     final event = memberEvents.first;
