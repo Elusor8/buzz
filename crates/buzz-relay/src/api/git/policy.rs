@@ -984,4 +984,380 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
             "owner push to a never-bound repo must remain allowed (got body: {body})"
         );
     }
+
+    /// Ref updates the owner shortcut currently authorizes on a channel-bound
+    /// repo. Each one is submitted alone: the hook accepts the whole push on
+    /// HTTP 200, and a bundled update would hide an operation that is still
+    /// allowed.
+    fn privileged_ref_updates() -> Vec<(&'static str, HookRefUpdate)> {
+        let zero = "0".repeat(40);
+        let base = "a".repeat(40);
+        let next = "b".repeat(40);
+        let other = "c".repeat(40);
+        vec![
+            (
+                "create branch",
+                HookRefUpdate {
+                    old_oid: zero.clone(),
+                    new_oid: base.clone(),
+                    ref_name: "refs/heads/main".to_string(),
+                    is_ancestor: false,
+                },
+            ),
+            (
+                "fast-forward branch",
+                HookRefUpdate {
+                    old_oid: base.clone(),
+                    new_oid: next.clone(),
+                    ref_name: "refs/heads/main".to_string(),
+                    is_ancestor: true,
+                },
+            ),
+            (
+                "force-push branch",
+                HookRefUpdate {
+                    old_oid: base.clone(),
+                    new_oid: other.clone(),
+                    ref_name: "refs/heads/main".to_string(),
+                    is_ancestor: false,
+                },
+            ),
+            (
+                "delete branch",
+                HookRefUpdate {
+                    old_oid: base.clone(),
+                    new_oid: zero.clone(),
+                    ref_name: "refs/heads/main".to_string(),
+                    is_ancestor: false,
+                },
+            ),
+            (
+                "create tag",
+                HookRefUpdate {
+                    old_oid: zero.clone(),
+                    new_oid: base.clone(),
+                    ref_name: "refs/tags/v1".to_string(),
+                    is_ancestor: false,
+                },
+            ),
+            (
+                "move tag",
+                HookRefUpdate {
+                    old_oid: base.clone(),
+                    new_oid: next.clone(),
+                    ref_name: "refs/tags/v1".to_string(),
+                    is_ancestor: true,
+                },
+            ),
+            (
+                "delete tag",
+                HookRefUpdate {
+                    old_oid: base,
+                    new_oid: zero.clone(),
+                    ref_name: "refs/tags/v1".to_string(),
+                    is_ancestor: false,
+                },
+            ),
+            (
+                "create non-branch ref",
+                HookRefUpdate {
+                    old_oid: zero,
+                    new_oid: other,
+                    ref_name: "refs/for/review".to_string(),
+                    is_ancestor: false,
+                },
+            ),
+        ]
+    }
+
+    struct BoundRepo {
+        state: Arc<AppState>,
+        community: buzz_core::CommunityId,
+        /// Channel named by the announcement. Push authority has to come
+        /// from a current membership row in this channel.
+        bound: uuid::Uuid,
+        /// A different live channel. Membership here must not authorize a
+        /// push to `bound`.
+        other: uuid::Uuid,
+        creator_pk: Vec<u8>,
+    }
+
+    async fn bound_repo_fixture() -> BoundRepo {
+        let state = policy_test_state().await;
+        state.db.migrate().await.expect("migrate");
+        let host = format!("policy-member-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("community")
+            .id;
+        let creator = nostr::Keys::generate();
+        let creator_pk = creator.public_key().to_bytes().to_vec();
+        state
+            .db
+            .ensure_user(community, &creator_pk)
+            .await
+            .expect("creator user");
+        let bound = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        for (id, name) in [(bound, "bound"), (other, "other")] {
+            state
+                .db
+                .create_channel_with_id(
+                    community,
+                    id,
+                    &format!("{name}-{}", id.simple()),
+                    buzz_db::channel::ChannelType::Stream,
+                    buzz_db::channel::ChannelVisibility::Open,
+                    None,
+                    &creator_pk,
+                    None,
+                )
+                .await
+                .expect("channel");
+        }
+        BoundRepo {
+            state,
+            community,
+            bound,
+            other,
+            creator_pk,
+        }
+    }
+
+    async fn ensure_member(fx: &BoundRepo, channel: uuid::Uuid, pubkey: &[u8]) {
+        fx.state
+            .db
+            .ensure_user(fx.community, pubkey)
+            .await
+            .expect("user");
+        fx.state
+            .db
+            .add_member(
+                fx.community,
+                channel,
+                pubkey,
+                buzz_core::channel::MemberRole::Member,
+                Some(&fx.creator_pk),
+            )
+            .await
+            .expect("add member");
+    }
+
+    async fn announce_bound(
+        fx: &BoundRepo,
+        keys: &nostr::Keys,
+        repo_id: &str,
+        channel: uuid::Uuid,
+    ) {
+        use nostr::{EventBuilder, Kind, Tag};
+        let event = EventBuilder::new(Kind::Custom(30617), "")
+            .tags(vec![
+                Tag::parse(["d", repo_id]).unwrap(),
+                Tag::parse(["buzz-channel", &channel.to_string()]).unwrap(),
+            ])
+            .sign_with_keys(keys)
+            .expect("sign 30617");
+        fx.state
+            .db
+            .insert_event(fx.community, &event, None)
+            .await
+            .expect("insert 30617");
+    }
+
+    async fn push_as(
+        fx: &BoundRepo,
+        repo_id: &str,
+        repo_owner_hex: &str,
+        pusher_hex: &str,
+        update: HookRefUpdate,
+    ) -> StatusCode {
+        let mut req = HookCallbackRequest {
+            repo_id: repo_id.to_string(),
+            repo_owner: repo_owner_hex.to_string(),
+            community_id: fx.community.as_uuid().to_string(),
+            pusher_pubkey: pusher_hex.to_string(),
+            ref_updates: vec![update],
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            signature: String::new(),
+        };
+        let secret = fx.state.config.git_hook_hmac_secret.clone();
+        sign_request(&mut req, secret.as_bytes());
+        hook_policy_check(State(Arc::clone(&fx.state)), Json(req))
+            .await
+            .status()
+    }
+
+    async fn assert_every_update_refused(
+        fx: &BoundRepo,
+        repo_id: &str,
+        repo_owner_hex: &str,
+        pusher_hex: &str,
+        who: &str,
+    ) {
+        let mut allowed = Vec::new();
+        for (label, update) in privileged_ref_updates() {
+            let status = push_as(fx, repo_id, repo_owner_hex, pusher_hex, update).await;
+            if !status.is_client_error() {
+                allowed.push(format!("{label} ({status})"));
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "{who} must not update a channel-bound repo without current membership \
+             in that channel; still allowed: {}",
+            allowed.join(", ")
+        );
+    }
+
+    /// The pre-receive callback is the push gate (`receive_pack` does not
+    /// apply the read-gate membership check). A relay member who announces a
+    /// repo into a channel they do not belong to — while belonging to a
+    /// different channel — must not be treated as repository Owner.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn push_policy_refuses_announcer_who_never_joined_bound_channel() {
+        let fx = bound_repo_fixture().await;
+        let announcer = nostr::Keys::generate();
+        let announcer_pk = announcer.public_key().to_bytes().to_vec();
+        let announcer_hex = announcer.public_key().to_hex();
+        ensure_member(&fx, fx.other, &announcer_pk).await;
+        let repo_id = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        announce_bound(&fx, &announcer, &repo_id, fx.bound).await;
+
+        assert_every_update_refused(
+            &fx,
+            &repo_id,
+            &announcer_hex,
+            &announcer_hex,
+            "announcement author who never joined the bound channel",
+        )
+        .await;
+    }
+
+    /// Membership at announcement time is not authority. The callback has to
+    /// read the bound channel's membership as it is when the push arrives, so
+    /// removing the author after the kind:30617 is stored closes the push.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn push_policy_refuses_announcer_after_membership_removed() {
+        let fx = bound_repo_fixture().await;
+        let announcer = nostr::Keys::generate();
+        let announcer_pk = announcer.public_key().to_bytes().to_vec();
+        let announcer_hex = announcer.public_key().to_hex();
+        ensure_member(&fx, fx.bound, &announcer_pk).await;
+        let repo_id = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        announce_bound(&fx, &announcer, &repo_id, fx.bound).await;
+
+        let allowed = push_as(
+            &fx,
+            &repo_id,
+            &announcer_hex,
+            &announcer_hex,
+            HookRefUpdate {
+                old_oid: "a".repeat(40),
+                new_oid: "b".repeat(40),
+                ref_name: "refs/heads/main".to_string(),
+                is_ancestor: true,
+            },
+        )
+        .await;
+        assert_eq!(
+            allowed,
+            StatusCode::OK,
+            "a current member who announced the repo must still be able to fast-forward"
+        );
+
+        fx.state
+            .db
+            .remove_member(fx.community, fx.bound, &announcer_pk, &fx.creator_pk)
+            .await
+            .expect("channel admin removes announcer");
+
+        assert_every_update_refused(
+            &fx,
+            &repo_id,
+            &announcer_hex,
+            &announcer_hex,
+            "announcement author removed from the bound channel",
+        )
+        .await;
+    }
+
+    /// The human recorded as owner of the announcing agent gets the same
+    /// shortcut. It must not survive once neither that human nor the
+    /// announcing key has a current membership row in the bound channel,
+    /// even if the human is a member of some other channel.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn push_policy_refuses_managed_agent_owner_without_current_membership() {
+        let fx = bound_repo_fixture().await;
+        let human = nostr::Keys::generate();
+        let agent = nostr::Keys::generate();
+        let human_pk = human.public_key().to_bytes().to_vec();
+        let agent_pk = agent.public_key().to_bytes().to_vec();
+        let human_hex = human.public_key().to_hex();
+        let agent_hex = agent.public_key().to_hex();
+        ensure_member(&fx, fx.other, &human_pk).await;
+        ensure_member(&fx, fx.bound, &agent_pk).await;
+        let claimed = fx
+            .state
+            .db
+            .set_agent_owner(fx.community, &agent_pk, &human_pk)
+            .await
+            .expect("record agent owner");
+        assert!(claimed, "agent owner row must be recorded");
+
+        let repo_id = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        announce_bound(&fx, &agent, &repo_id, fx.bound).await;
+        fx.state
+            .db
+            .remove_member(fx.community, fx.bound, &agent_pk, &fx.creator_pk)
+            .await
+            .expect("channel admin removes announcing agent");
+
+        let mut still_allowed = Vec::new();
+        for (label, update) in privileged_ref_updates() {
+            let status = push_as(&fx, &repo_id, &agent_hex, &human_hex, update).await;
+            if !status.is_client_error() {
+                still_allowed.push(format!("removed agent / {label} ({status})"));
+            }
+        }
+
+        // Neither key was ever a member of the bound channel.
+        let outsider_agent = nostr::Keys::generate();
+        let outsider_agent_pk = outsider_agent.public_key().to_bytes().to_vec();
+        fx.state
+            .db
+            .ensure_user(fx.community, &outsider_agent_pk)
+            .await
+            .expect("outsider agent user");
+        let claimed = fx
+            .state
+            .db
+            .set_agent_owner(fx.community, &outsider_agent_pk, &human_pk)
+            .await
+            .expect("record outsider agent owner");
+        assert!(claimed, "outsider agent owner row must be recorded");
+        let outsider_repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        announce_bound(&fx, &outsider_agent, &outsider_repo, fx.bound).await;
+        let outsider_hex = outsider_agent.public_key().to_hex();
+        for (label, update) in privileged_ref_updates() {
+            let status = push_as(&fx, &outsider_repo, &outsider_hex, &human_hex, update).await;
+            if !status.is_client_error() {
+                still_allowed.push(format!("never-joined agent / {label} ({status})"));
+            }
+        }
+        assert!(
+            still_allowed.is_empty(),
+            "a managed-agent owner must not update a channel-bound repo unless the \
+             pusher or the announcing key is a current member of that channel; \
+             still allowed: {}",
+            still_allowed.join(", ")
+        );
+    }
 }
