@@ -66,6 +66,12 @@ const CARD_WIDTH: u32 = 1500;
 const MANIFEST_AVATAR_MAX_DIM: u32 = 512;
 /// Upper bound for a fetched avatar (pre-resize input to the model).
 const MAX_AVATAR_FETCH_BYTES: usize = 10 * 1024 * 1024;
+/// Largest width or height accepted for an image that is downscaled into the
+/// card (largest target edge is 1024px).
+const MAX_INPUT_IMAGE_DIM: u32 = 4096;
+/// Decode allocation ceiling for card inputs: one 8-bit RGBA frame at
+/// [`MAX_INPUT_IMAGE_DIM`] square.
+const MAX_INPUT_IMAGE_DECODE_BYTES: u64 = 4096 * 4096 * 4;
 /// One mint is a single long API call (~2–3 minutes observed).
 const MINT_TIMEOUT_SECS: u64 = 600;
 
@@ -377,9 +383,28 @@ fn image_data_url(bytes: &[u8], max_dim: u32) -> Result<String, String> {
     ))
 }
 
+/// Decode an input image, refusing from the header alone anything wider or
+/// taller than [`MAX_INPUT_IMAGE_DIM`] or whose decoded buffers would exceed
+/// [`MAX_INPUT_IMAGE_DECODE_BYTES`]. Avatar URLs come from other community
+/// members, and a few-MiB compressed file can otherwise expand into a bitmap
+/// of hundreds of MiB before it is ever scaled down to card size.
+fn decode_input_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to decode image: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_INPUT_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_INPUT_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_INPUT_IMAGE_DECODE_BYTES);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("Failed to decode image: {e}"))
+}
+
 /// Re-encode an image as PNG, downscaling so neither side exceeds `max_dim`.
 fn png_bytes_resized(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("Failed to decode image: {e}"))?;
+    let img = decode_input_image(bytes)?;
     let img = if img.width().max(img.height()) > max_dim {
         img.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3)
     } else {

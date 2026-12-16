@@ -246,20 +246,44 @@ fn kind0_picture_wins_over_record_avatar_unless_blank() {
     assert_eq!(preferred_avatar_url(None, None), None);
 }
 
-#[test]
-fn unlocked_manifest_inlines_real_avatar_bytes_downscaled() {
-    // 700px source (over MANIFEST_AVATAR_MAX_DIM) in a solid color.
+fn solid_rgba_png(width: u32, height: u32) -> Vec<u8> {
     let avatar = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-        700,
-        700,
+        width,
+        height,
         image::Rgba([9, 120, 33, 255]),
     ));
     let mut avatar_png = std::io::Cursor::new(Vec::new());
     avatar
         .write_to(&mut avatar_png, image::ImageFormat::Png)
         .unwrap();
+    avatar_png.into_inner()
+}
 
-    let inlined = manifest_avatar_bytes(false, avatar_png.get_ref(), None)
+#[test]
+fn avatar_dimensions_preserve_images_at_or_below_the_resize_limit() {
+    for (width, height) in [(32, 24), (16, 16)] {
+        let png = solid_rgba_png(width, height);
+        let resized = png_bytes_resized(&png, 32).unwrap();
+        let img = decode_input_image(&resized).unwrap();
+        assert_eq!((img.width(), img.height()), (width, height));
+    }
+}
+
+#[test]
+fn avatar_dimensions_scale_either_long_edge_to_the_resize_limit() {
+    for (width, height) in [(64, 32), (32, 64)] {
+        let png = solid_rgba_png(width, height);
+        let resized = png_bytes_resized(&png, 32).unwrap();
+        let img = decode_input_image(&resized).unwrap();
+        assert_eq!((img.width(), img.height()), (width / 2, height / 2));
+    }
+}
+
+#[test]
+fn unlocked_manifest_inlines_real_avatar_bytes_downscaled() {
+    // 700px source (over MANIFEST_AVATAR_MAX_DIM) in a solid color.
+    let avatar_png = solid_rgba_png(700, 700);
+    let inlined = manifest_avatar_bytes(false, &avatar_png, None)
         .unwrap()
         .expect("unlocked mints must inline the real avatar");
     let img = image::load_from_memory(&inlined).unwrap();
