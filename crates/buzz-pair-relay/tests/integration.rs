@@ -3,13 +3,16 @@
 //! Each test spins up a relay on a random port (`:0`), connects one or more
 //! WebSocket clients, and exercises the observable protocol surface.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio::net::{TcpListener, TcpSocket};
+use tokio_tungstenite::{
+    client_async, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+};
 
 use buzz_pair_relay::{run_server, Relay};
 
@@ -43,6 +46,26 @@ async fn start_relay() -> String {
 async fn connect(url: &str) -> WS {
     let (ws, _) = connect_async(url).await.unwrap();
     ws
+}
+
+/// Connect a WebSocket client whose TCP source address is `local_ip`
+/// (any 127.0.0.0/8 address works on loopback).
+async fn connect_from(url: &str, local_ip: Ipv4Addr) -> Result<WS, String> {
+    let port: u16 = url
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .ok_or("bad url")?;
+    let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+    socket
+        .bind(SocketAddr::new(IpAddr::V4(local_ip), 0))
+        .map_err(|e| e.to_string())?;
+    let stream = socket.connect(server).await.map_err(|e| e.to_string())?;
+    let (ws, _) = client_async(url, MaybeTlsStream::Plain(stream))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ws)
 }
 
 /// Send a JSON value as a text frame.
@@ -580,19 +603,28 @@ async fn test_invalid_hex_in_event_id() {
     assert_eq!(resp[2], false);
 }
 
-/// 17. Global connection cap: 128 connections succeed; 129th is rejected.
-///     After closing one, a new connection succeeds.
+/// 17. Global connection cap: 128 connections (spread over 16 addresses)
+///     succeed; the 129th, from a fresh address, is rejected. After closing
+///     one, a new connection succeeds.
 #[tokio::test]
 async fn test_global_conn_cap() {
     let url = start_relay().await;
 
     let mut conns: Vec<WS> = Vec::with_capacity(128);
-    for _ in 0..128 {
-        conns.push(connect(&url).await);
+    for host in 10..26u8 {
+        for _ in 0..8 {
+            conns.push(
+                connect_from(&url, Ipv4Addr::new(127, 0, 0, host))
+                    .await
+                    .unwrap(),
+            );
+        }
     }
+    assert_eq!(conns.len(), 128);
 
     // 129th should fail (server returns 503).
-    let result = connect_async(&url).await;
+    let fresh = Ipv4Addr::new(127, 0, 0, 40);
+    let result = connect_from(&url, fresh).await;
     assert!(result.is_err(), "expected 129th connection to fail");
 
     // Close one connection.
@@ -602,7 +634,58 @@ async fn test_global_conn_cap() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Now a new connection should succeed.
-    let _new = connect(&url).await;
+    let _new = connect_from(&url, fresh).await.unwrap();
+}
+
+/// 17b. Per-address cap: one address gets 8 connections; its 9th is
+///      rejected, including when many handshakes race, while another
+///      address can still connect and subscribe.
+#[tokio::test]
+async fn test_per_address_conn_cap() {
+    let url = start_relay().await;
+    let attacker = Ipv4Addr::new(127, 0, 0, 2);
+
+    let mut tasks = Vec::new();
+    for _ in 0..64 {
+        let url = url.clone();
+        tasks.push(tokio::spawn(
+            async move { connect_from(&url, attacker).await },
+        ));
+    }
+    let mut held: Vec<WS> = Vec::new();
+    for t in tasks {
+        if let Ok(ws) = t.await.unwrap() {
+            held.push(ws);
+        }
+    }
+    assert_eq!(held.len(), 8, "one address must hold at most 8 connections");
+    assert!(connect_from(&url, attacker).await.is_err());
+
+    let mut other = connect_from(&url, Ipv4Addr::new(127, 0, 0, 3))
+        .await
+        .unwrap();
+    send(&mut other, &json!(["REQ", "s1", {"#p": [P_A]}])).await;
+    let eose = recv(&mut other).await;
+    assert_eq!(eose[0], "EOSE");
+
+    // Releasing one attacker slot frees exactly one for that address.
+    held.pop().unwrap().close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    held.push(connect_from(&url, attacker).await.unwrap());
+    assert!(connect_from(&url, attacker).await.is_err());
+}
+
+/// 17c. A connection that never subscribes or publishes is closed after the
+///      30 s idle cutoff, well before the 120 s session cap.
+#[tokio::test(start_paused = true)]
+async fn test_idle_conn_closed() {
+    let url = start_relay().await;
+    let mut idle = connect(&url).await;
+
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+
+    assert_closed(&mut idle).await;
 }
 
 /// 18. Session event cap: 6 EVENTs are accepted; 7th is rejected with
@@ -985,7 +1068,7 @@ async fn test_close_handshake() {
 }
 
 /// 35. Connection counter does not leak: open/close 5 connections, then open
-///     128 more — all should succeed.
+///     the full per-address allowance of 8 — all should succeed.
 #[tokio::test]
 async fn test_conn_counter_no_leak() {
     let url = start_relay().await;
@@ -998,12 +1081,12 @@ async fn test_conn_counter_no_leak() {
     // Give the relay time to decrement counters.
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Now open 128 connections — all should succeed.
-    let mut conns: Vec<WS> = Vec::with_capacity(128);
-    for _ in 0..128 {
+    // Now open 8 connections (the per-address cap) — all should succeed.
+    let mut conns: Vec<WS> = Vec::with_capacity(8);
+    for _ in 0..8 {
         conns.push(connect(&url).await);
     }
-    assert_eq!(conns.len(), 128);
+    assert_eq!(conns.len(), 8);
 }
 
 /// 36. Fan-out drops do not close the subscriber connection.
