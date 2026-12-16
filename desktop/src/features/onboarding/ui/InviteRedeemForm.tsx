@@ -116,7 +116,7 @@ export function InviteRedeemForm({
     const code = parsedInvite?.code;
     let cancelled = false;
     const timeoutId = window.setTimeout(() => {
-      void getJoinPolicy(relayWsUrl, code ? "webview" : "native")
+      void getJoinPolicy(relayWsUrl)
         .then((policy) => {
           if (cancelled || !policy) return;
           setJoinPolicy(policy);
@@ -154,7 +154,7 @@ export function InviteRedeemForm({
         setPolicyError(null);
         setIsLoadingPolicy(true);
         try {
-          const policy = await getJoinPolicy(normalizedRelayUrl, "native");
+          const policy = await getJoinPolicy(normalizedRelayUrl);
           if (!policy) {
             onConnect?.(normalizedRelayUrl);
             return;
@@ -203,7 +203,7 @@ export function InviteRedeemForm({
       setPolicyError(null);
       setIsLoadingPolicy(true);
       try {
-        const policy = await getJoinPolicy(relayWsUrl, "webview");
+        const policy = await getJoinPolicy(relayWsUrl);
         if (!policy) {
           onRedeem(relayWsUrl, parsedInvite.code);
           return;
