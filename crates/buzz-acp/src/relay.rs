@@ -152,13 +152,70 @@ pub(crate) fn channel_type_from_tags(tags: &[serde_json::Value]) -> String {
             }
         }
     }
-    if declared_type == Some("dm") || is_hidden {
+    // The relay always emits a `t` tag; a record without one cannot prove the
+    // channel is not a DM, so it is classified fail-closed as one.
+    if declared_type.is_none() || declared_type == Some("dm") || is_hidden {
         "dm".to_string()
     } else if declared_type == Some("private") || is_private {
         "private".to_string()
     } else {
         "stream".to_string()
     }
+}
+
+/// Keep only the metadata events that claim the relay's key as author.
+///
+/// The claim is checked cryptographically later by [`verified_metadata_tags`];
+/// with no known relay key, nothing is kept and channels stay `unknown`.
+pub(crate) fn relay_authored_metadata(
+    meta_events: &serde_json::Value,
+    relay_pubkey: Option<&nostr::PublicKey>,
+) -> serde_json::Value {
+    let Some(relay_hex) = relay_pubkey.map(|pk| pk.to_hex()) else {
+        return Value::Array(Vec::new());
+    };
+    let kept = meta_events
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|ev| ev.get("pubkey").and_then(|p| p.as_str()) == Some(relay_hex.as_str()))
+        .cloned()
+        .collect();
+    Value::Array(kept)
+}
+
+/// Return the tags of a kind:39000 metadata event only if it is authentic.
+///
+/// The event must parse as a Nostr event, carry a valid id and signature, be
+/// kind:39000, and have a `d` tag naming `expected_channel` when one is given.
+/// Callers must also check the author is the relay (see
+/// [`relay_authored_metadata`]). Anything else is untrusted and must not be
+/// used to classify a channel.
+pub(crate) fn verified_metadata_tags(
+    ev: &serde_json::Value,
+    expected_channel: Option<Uuid>,
+) -> Option<(Uuid, Vec<serde_json::Value>)> {
+    let event: Event = serde_json::from_value(ev.clone()).ok()?;
+    if event.verify().is_err()
+        || event.kind != Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_METADATA as u16)
+    {
+        return None;
+    }
+    let channel = event
+        .tags
+        .iter()
+        .find(|t| t.kind().to_string() == "d")
+        .and_then(|t| t.content())
+        .and_then(|d| d.parse::<Uuid>().ok())?;
+    if expected_channel.is_some_and(|expected| expected != channel) {
+        return None;
+    }
+    let tags = event
+        .tags
+        .iter()
+        .map(|t| serde_json::json!(t.as_slice()))
+        .collect();
+    Some((channel, tags))
 }
 
 /// Build the discovered-channel subscribe set from the membership UUIDs and the
@@ -179,17 +236,17 @@ pub(crate) fn merge_discovered_channels(
     let mut archived: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     if let Some(arr) = meta_events.as_array() {
         for ev in arr {
-            let tags = match ev.get("tags").and_then(|t| t.as_array()) {
-                Some(t) => t,
-                None => continue,
+            // Unverified metadata is ignored, leaving the channel `unknown` so
+            // security consumers lazy-resolve it or fail closed.
+            let Some((uuid, tags)) = verified_metadata_tags(ev, None) else {
+                warn!("ignoring kind:39000 metadata that failed verification");
+                continue;
             };
-            let mut d_val = None;
             let mut name = None;
             let mut is_archived = false;
-            for tag in tags {
+            for tag in &tags {
                 if let Some(arr) = tag.as_array() {
                     match arr.first().and_then(|v| v.as_str()) {
-                        Some("d") => d_val = arr.get(1).and_then(|v| v.as_str()),
                         Some("name") => name = arr.get(1).and_then(|v| v.as_str()),
                         Some("archived") => {
                             is_archived = arr.get(1).and_then(|v| v.as_str()) == Some("true")
@@ -198,17 +255,13 @@ pub(crate) fn merge_discovered_channels(
                     }
                 }
             }
-            if let Some(d) = d_val {
-                if let Ok(uuid) = d.parse::<Uuid>() {
-                    if is_archived {
-                        archived.insert(uuid);
-                        continue;
-                    }
-                    let ch_name = name.unwrap_or("unknown").to_string();
-                    let ch_type = channel_type_from_tags(tags);
-                    meta_map.insert(uuid, (ch_name, ch_type));
-                }
+            if is_archived {
+                archived.insert(uuid);
+                continue;
             }
+            let ch_name = name.unwrap_or("unknown").to_string();
+            let ch_type = channel_type_from_tags(&tags);
+            meta_map.insert(uuid, (ch_name, ch_type));
         }
     }
 
@@ -262,6 +315,31 @@ fn unix_now_secs() -> u64 {
 }
 
 impl RestClient {
+    /// Fetch the relay's own signing pubkey from its NIP-11 document.
+    ///
+    /// Relay-authored records (kind:39000 channel metadata) are only trusted
+    /// when signed by this key. Returns `None` on any failure.
+    pub async fn relay_pubkey(&self) -> Option<nostr::PublicKey> {
+        let resp = timeout(
+            Duration::from_secs(5),
+            self.http
+                .get(format!("{}/", self.base_url.trim_end_matches('/')))
+                .header("Accept", "application/nostr+json")
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let info: Value = timeout(Duration::from_secs(5), resp.json())
+            .await
+            .ok()?
+            .ok()?;
+        nostr::PublicKey::from_hex(info.get("pubkey")?.as_str()?).ok()
+    }
+
     /// Sign a NIP-98 HTTP Auth event (kind:27235) for the given method/URL/body.
     ///
     /// Returns the `Authorization: Nostr <base64>` header value (without the
@@ -722,6 +800,13 @@ impl HarnessRelay {
         let meta_events = rest.query(&[meta_filter]).await?;
 
         // Step 3: Build the final subscribe set, skipping archived channels.
+        // Only relay-signed metadata classifies a channel; without the relay
+        // key every channel stays `unknown` and is lazy-resolved later.
+        let relay_pubkey = rest.relay_pubkey().await;
+        if relay_pubkey.is_none() {
+            warn!("relay pubkey unavailable — channel metadata left unresolved");
+        }
+        let meta_events = relay_authored_metadata(&meta_events, relay_pubkey.as_ref());
         let map = merge_discovered_channels(channel_uuids, &meta_events);
 
         debug!("discovered {} channel(s)", map.len());
@@ -4084,19 +4169,105 @@ mod tests {
     }
 
     fn meta_event(uuid: Uuid, name: &str, extra: &[&str]) -> serde_json::Value {
+        let uuid = uuid.to_string();
         let mut tags = vec![
-            serde_json::json!(["d", uuid.to_string()]),
-            serde_json::json!(["name", name]),
+            Tag::parse(["d", uuid.as_str()]).unwrap(),
+            Tag::parse(["name", name]).unwrap(),
         ];
         // `extra` is a flat list of single-value tag names (e.g. archived=true).
         for pair in extra.chunks(2) {
             match pair {
-                [k, v] => tags.push(serde_json::json!([k, v])),
-                [k] => tags.push(serde_json::json!([k])),
+                [k, v] => tags.push(Tag::parse([*k, *v]).unwrap()),
+                [k] => tags.push(Tag::parse([*k]).unwrap()),
                 _ => {}
             }
         }
-        serde_json::json!({ "tags": tags })
+        let event = EventBuilder::new(
+            Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_METADATA as u16),
+            "",
+        )
+        .tags(tags)
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+        serde_json::to_value(&event).unwrap()
+    }
+
+    #[test]
+    fn merge_discovered_channels_ignores_unsigned_metadata() {
+        let channel = Uuid::new_v4();
+        let meta = serde_json::json!([{
+            "kind": buzz_core::kind::KIND_NIP29_GROUP_METADATA,
+            "tags": [["d", channel.to_string()], ["name", "n"], ["t", "stream"]]
+        }]);
+        let map = merge_discovered_channels(vec![channel], &meta);
+        assert_eq!(map[&channel].channel_type, "unknown");
+    }
+
+    #[test]
+    fn merge_discovered_channels_ignores_tampered_metadata() {
+        let channel = Uuid::new_v4();
+        let mut ev = meta_event(channel, "dm", &["t", "dm", "hidden"]);
+        ev["tags"] =
+            serde_json::json!([["d", channel.to_string()], ["name", "n"], ["t", "stream"]]);
+        let map = merge_discovered_channels(vec![channel], &serde_json::json!([ev]));
+        assert_eq!(map[&channel].channel_type, "unknown");
+    }
+
+    #[test]
+    fn merge_discovered_channels_accepts_signed_stream_metadata() {
+        let channel = Uuid::new_v4();
+        let meta = serde_json::json!([meta_event(channel, "s", &["t", "stream"])]);
+        let map = merge_discovered_channels(vec![channel], &meta);
+        assert_eq!(map[&channel].channel_type, "stream");
+    }
+
+    #[test]
+    fn relay_authored_metadata_drops_foreign_signers() {
+        let channel = Uuid::new_v4();
+        let ev = meta_event(channel, "s", &["t", "stream"]);
+        let meta = serde_json::json!([ev.clone()]);
+        let foreign = Keys::generate().public_key();
+        let relay = nostr::PublicKey::from_hex(ev["pubkey"].as_str().unwrap()).unwrap();
+
+        let map = merge_discovered_channels(
+            vec![channel],
+            &relay_authored_metadata(&meta, Some(&foreign)),
+        );
+        assert_eq!(map[&channel].channel_type, "unknown");
+
+        let map = merge_discovered_channels(vec![channel], &relay_authored_metadata(&meta, None));
+        assert_eq!(map[&channel].channel_type, "unknown");
+
+        let map =
+            merge_discovered_channels(vec![channel], &relay_authored_metadata(&meta, Some(&relay)));
+        assert_eq!(map[&channel].channel_type, "stream");
+    }
+
+    #[test]
+    fn channel_type_without_declared_type_fails_closed_as_dm() {
+        let tags = vec![
+            serde_json::json!(["name", "n"]),
+            serde_json::json!(["public"]),
+        ];
+        assert_eq!(channel_type_from_tags(&tags), "dm");
+    }
+
+    #[test]
+    fn verified_metadata_tags_rejects_wrong_channel_and_kind() {
+        let channel = Uuid::new_v4();
+        let ev = meta_event(channel, "s", &["t", "stream"]);
+        assert!(verified_metadata_tags(&ev, Some(channel)).is_some());
+        assert!(verified_metadata_tags(&ev, Some(Uuid::new_v4())).is_none());
+
+        let other_kind = EventBuilder::new(Kind::Custom(39001), "")
+            .tags([
+                Tag::parse(["d", channel.to_string().as_str()]).unwrap(),
+                Tag::parse(["t", "stream"]).unwrap(),
+            ])
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let other_kind = serde_json::to_value(&other_kind).unwrap();
+        assert!(verified_metadata_tags(&other_kind, Some(channel)).is_none());
     }
 
     #[test]

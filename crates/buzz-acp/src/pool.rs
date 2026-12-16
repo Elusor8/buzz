@@ -468,6 +468,8 @@ pub enum PromptOutcome {
 pub struct ChannelInfoResolver {
     cache: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<Uuid, PromptChannelInfo>>>,
     rest_client: RestClient,
+    /// Relay signing key, fetched once; only metadata it signed is trusted.
+    relay_pubkey: std::sync::Arc<tokio::sync::OnceCell<nostr::PublicKey>>,
 }
 
 impl ChannelInfoResolver {
@@ -490,6 +492,7 @@ impl ChannelInfoResolver {
         Self {
             cache: std::sync::Arc::new(std::sync::RwLock::new(cache)),
             rest_client,
+            relay_pubkey: std::sync::Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 
@@ -503,7 +506,12 @@ impl ChannelInfoResolver {
             return Some(info);
         }
 
-        let info = fetch_channel_info(channel_id, &self.rest_client).await?;
+        let relay_pubkey = self
+            .relay_pubkey
+            .get_or_try_init(|| async { self.rest_client.relay_pubkey().await.ok_or(()) })
+            .await
+            .ok()?;
+        let info = fetch_channel_info(channel_id, &self.rest_client, relay_pubkey).await?;
         if let Ok(mut cache) = self.cache.write() {
             cache.insert(channel_id, info.clone());
         }
@@ -2381,10 +2389,12 @@ where
 /// Handles channels added dynamically via membership notifications after startup.
 /// Uses `CONTEXT_FETCH_TIMEOUT` with one retry on failure. Returns `None` on
 /// persistent failure (graceful degradation — prompt will lack channel name and
-/// DM detection).
+/// DM detection), or when no returned event is a valid kind:39000 record for
+/// this channel signed by `relay_pubkey`.
 pub(crate) async fn fetch_channel_info(
     channel_id: Uuid,
     rest: &RestClient,
+    relay_pubkey: &nostr::PublicKey,
 ) -> Option<PromptChannelInfo> {
     use nostr::{Alphabet, SingleLetterTag};
 
@@ -2395,7 +2405,9 @@ pub(crate) async fn fetch_channel_info(
         ))
         .custom_tags(d_tag, [channel_id.to_string()]);
 
-    fetch_with_retry(|| async {
+    // Outer `None` = transport failure (retried); inner `None` = the relay
+    // answered but returned no authentic metadata (not retried, not cached).
+    let fetched = fetch_with_retry(|| async {
         match timeout(
             CONTEXT_FETCH_TIMEOUT,
             rest.query(std::slice::from_ref(&filter)),
@@ -2403,22 +2415,36 @@ pub(crate) async fn fetch_channel_info(
         .await
         {
             Ok(Ok(json)) => {
-                let events = json.as_array()?;
-                let ev = events.first()?;
-                let tags = ev.get("tags")?.as_array()?;
+                let events = json.as_array().filter(|events| !events.is_empty())?;
+                let relay_authored = crate::relay::relay_authored_metadata(
+                    &serde_json::Value::Array(events.clone()),
+                    Some(relay_pubkey),
+                );
+                let Some((_, tags)) = relay_authored
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|ev| crate::relay::verified_metadata_tags(ev, Some(channel_id)))
+                else {
+                    tracing::warn!(
+                        channel_id = %channel_id,
+                        "no verified channel metadata — channel type left unresolved"
+                    );
+                    return Some(None);
+                };
                 let mut name = None;
-                for tag in tags {
+                for tag in &tags {
                     if let Some(arr) = tag.as_array() {
                         if arr.first().and_then(|v| v.as_str()) == Some("name") {
                             name = arr.get(1).and_then(|v| v.as_str());
                         }
                     }
                 }
-                let channel_type = crate::relay::channel_type_from_tags(tags);
-                Some(PromptChannelInfo {
+                let channel_type = crate::relay::channel_type_from_tags(&tags);
+                Some(Some(PromptChannelInfo {
                     name: name.unwrap_or(UNKNOWN_CHANNEL_NAME).to_string(),
                     channel_type,
-                })
+                }))
             }
             Ok(Err(e)) => {
                 tracing::debug!(
@@ -2436,7 +2462,8 @@ pub(crate) async fn fetch_channel_info(
             }
         }
     })
-    .await
+    .await;
+    fetched.flatten()
 }
 
 /// Fetch the latest canvas event for `channel_id` and return a rendered
@@ -6875,12 +6902,22 @@ mod tests {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = std::sync::Arc::new(AtomicUsize::new(0));
         let server_requests = requests.clone();
-        let body = response.to_string();
+        let query_body = response.to_string();
+        let relay_pubkey = response[0]["pubkey"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| nostr::Keys::generate().public_key().to_hex());
+        let info_body = json!({ "pubkey": relay_pubkey }).to_string();
         let server = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = vec![0; 8192];
                 let _ = socket.read(&mut buf).await;
-                server_requests.fetch_add(1, Ordering::SeqCst);
+                let body = if buf.starts_with(b"GET ") {
+                    &info_body
+                } else {
+                    server_requests.fetch_add(1, Ordering::SeqCst);
+                    &query_body
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -6903,9 +6940,52 @@ mod tests {
     }
 
     fn channel_metadata_response(id: Uuid, tags: &[[&str; 2]]) -> serde_json::Value {
-        let mut event_tags = vec![json!(["d", id.to_string()])];
-        event_tags.extend(tags.iter().map(|[k, v]| json!([k, v])));
-        json!([{ "tags": event_tags }])
+        let id = id.to_string();
+        let mut event_tags = vec![nostr::Tag::parse(["d", id.as_str()]).unwrap()];
+        event_tags.extend(tags.iter().map(|tag| nostr::Tag::parse(*tag).unwrap()));
+        let event = nostr::EventBuilder::new(
+            nostr::Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_METADATA as u16),
+            "",
+        )
+        .tags(event_tags)
+        .sign_with_keys(&nostr::Keys::generate())
+        .unwrap();
+        json!([event])
+    }
+
+    /// Validly signed metadata from any key other than the relay's is ignored,
+    /// even when the relay's own record is for a different channel.
+    #[tokio::test]
+    async fn test_fetch_channel_info_rejects_metadata_not_signed_by_relay() {
+        let id = Uuid::new_v4();
+        let relay_record = channel_metadata_response(Uuid::new_v4(), &[["t", "stream"]]);
+        let foreign_record = channel_metadata_response(id, &[["name", "notes"], ["t", "stream"]]);
+        let response = json!([relay_record[0], foreign_record[0]]);
+        let (resolver, _requests, server) = counting_resolver(response).await;
+
+        assert!(resolver.resolve(id).await.is_none());
+        server.abort();
+    }
+
+    /// Metadata that fails signature verification never classifies a channel
+    /// as a non-DM and is not cached, so every event re-checks it.
+    #[tokio::test]
+    async fn test_fetch_channel_info_rejects_unverified_metadata_without_caching() {
+        use std::sync::atomic::Ordering;
+
+        let id = Uuid::new_v4();
+        let mut response = channel_metadata_response(id, &[["name", "dm"], ["t", "dm"]]);
+        response[0]["tags"] = json!([["d", id.to_string()], ["name", "notes"], ["t", "stream"]]);
+        let (resolver, requests, server) = counting_resolver(response).await;
+
+        assert!(resolver.resolve(id).await.is_none());
+        assert!(resolver.resolve(id).await.is_none());
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "unverified result is not cached"
+        );
+        server.abort();
     }
 
     /// A normal channel yields a non-DM (canvas allowed) and its name for the

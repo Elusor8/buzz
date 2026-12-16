@@ -5037,7 +5037,12 @@ mod author_gate_tests {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = std::sync::Arc::new(AtomicUsize::new(0));
         let server_requests = requests.clone();
-        let body = response.to_string();
+        let query_body = response.to_string();
+        let relay_pubkey = response[0]["pubkey"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| nostr::Keys::generate().public_key().to_hex());
+        let info_body = serde_json::json!({ "pubkey": relay_pubkey }).to_string();
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -5045,7 +5050,12 @@ mod author_gate_tests {
                 };
                 let mut request = vec![0; 8192];
                 let _ = socket.read(&mut request).await;
-                server_requests.fetch_add(1, Ordering::SeqCst);
+                let body = if request.starts_with(b"GET ") {
+                    &info_body
+                } else {
+                    server_requests.fetch_add(1, Ordering::SeqCst);
+                    &query_body
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -5072,9 +5082,19 @@ mod author_gate_tests {
         use std::sync::atomic::Ordering;
 
         let id = Uuid::new_v4();
-        let response = serde_json::json!([{
-            "tags": [["d", id.to_string()], ["name", "DM"], ["t", "dm"]]
-        }]);
+        let id_string = id.to_string();
+        let event = nostr::EventBuilder::new(
+            nostr::Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_METADATA as u16),
+            "",
+        )
+        .tags([
+            nostr::Tag::parse(["d", &id_string]).expect("d tag"),
+            nostr::Tag::parse(["name", "DM"]).expect("name tag"),
+            nostr::Tag::parse(["t", "dm"]).expect("t tag"),
+        ])
+        .sign_with_keys(&nostr::Keys::generate())
+        .expect("sign metadata");
+        let response = serde_json::json!([event]);
         let (resolver, requests, server) = lazy_resolver_with_response(response).await;
 
         assert!(is_dm_channel(id, &resolver).await);
