@@ -264,6 +264,45 @@ void main() {
       expect(candidates, isEmpty);
     });
 
+    test('directory entries without a verified owner are not agents', () {
+      final candidates = buildMentionCandidates(
+        members: const [],
+        relayAgents: [
+          AgentDirectoryEntry(
+            pubkey: agentPubkey,
+            displayName: 'Helper Bot',
+            respondTo: 'allowlist',
+            respondToAllowlist: [userPubkey],
+          ),
+        ],
+        sharedChannelIds: const {},
+        userCache: const {},
+        ownerByAgentPubkey: const {},
+        currentPubkey: userPubkey,
+      );
+      expect(candidates, isEmpty);
+
+      final searched = buildMentionCandidates(
+        members: const [],
+        relayAgents: [
+          AgentDirectoryEntry(
+            pubkey: agentPubkey,
+            respondTo: 'allowlist',
+            respondToAllowlist: [userPubkey],
+          ),
+        ],
+        sharedChannelIds: const {},
+        userCache: const {},
+        ownerByAgentPubkey: const {},
+        searchResults: [
+          UserProfile(pubkey: agentPubkey, displayName: 'Helper Bot'),
+        ],
+        currentPubkey: userPubkey,
+      );
+      expect(searched, hasLength(1));
+      expect(searched.single.isAgent, isFalse);
+    });
+
     test('search results never duplicate channel members', () {
       final candidates = buildMentionCandidates(
         members: [member(memberPubkey)],

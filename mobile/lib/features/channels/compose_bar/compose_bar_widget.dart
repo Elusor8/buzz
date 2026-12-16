@@ -426,7 +426,8 @@ class ComposeBar extends HookConsumerWidget {
 
       // Mentioning humans outside the channel prompts "Invite" / "Do
       // nothing" (send without inviting) — mirrors desktop's
-      // NonMemberMentionDialog. Agents keep the existing silent auto-add.
+      // NonMemberMentionDialog. Only agents with a verified owner are added
+      // silently.
       if (scan.humans.isNotEmpty) {
         if (!context.mounted) return;
         final choice = await _promptNonMemberMention(

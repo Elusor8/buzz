@@ -166,12 +166,16 @@ Future<void> _sendNativeAttachmentPopoverCall(
 /// [main].
 late SharedPreferences _testPrefs;
 
+/// Verified NIP-OA owner given to relay agents unless a test overrides it.
+final _agentOwnerPubkey = 'e' * 64;
+
 Widget _buildComposeBar({
   required MediaUploadService uploadService,
   required ComposeBarOnSend onSend,
   List<ChannelMember> members = const <ChannelMember>[],
   Future<List<ChannelMember>>? membersFuture,
   List<AgentDirectoryEntry> relayAgents = const <AgentDirectoryEntry>[],
+  Map<String, String>? agentOwners,
   List<Channel> channels = const <Channel>[],
   String? currentPubkey,
   bool? supportsShowingSystemContextMenu,
@@ -190,7 +194,11 @@ Widget _buildComposeBar({
         'channel-1',
       ).overrideWith((ref) => membersFuture ?? Future.value(members)),
       agentDirectoryProvider.overrideWith((ref) async => relayAgents),
-      agentOwnersProvider.overrideWith((ref) async => const <String, String>{}),
+      agentOwnersProvider.overrideWith(
+        (ref) async =>
+            agentOwners ??
+            {for (final agent in relayAgents) agent.pubkey: _agentOwnerPubkey},
+      ),
       relayClientProvider.overrideWithValue(
         RelayClient(baseUrl: 'http://localhost:3000'),
       ),
@@ -2967,6 +2975,68 @@ void main() {
         ['role', 'bot'],
       ]);
     });
+
+    testWidgets(
+      'does not offer or add a directory entry without a verified owner',
+      (tester) async {
+        final signer = nostr.Keys.generate();
+        final publishedEvents = <Map<String, dynamic>>[];
+        await tester.pumpWidget(
+          _buildComposeBar(
+            uploadService: _testUploadService(signer.nsec),
+            currentPubkey: signer.public,
+            members: [
+              ChannelMember(
+                pubkey: signer.public,
+                role: 'owner',
+                joinedAt: DateTime(2024),
+              ),
+            ],
+            relayAgents: [
+              AgentDirectoryEntry(
+                pubkey: 'c' * 64,
+                displayName: 'Helper Bot',
+                respondTo: 'allowlist',
+                respondToAllowlist: [signer.public.toLowerCase()],
+              ),
+            ],
+            agentOwners: const <String, String>{},
+            channels: [_makeCurrentChannel(), _makeSharedMemberChannel()],
+            onSend:
+                (
+                  content,
+                  mentionPubkeys, {
+                  mediaTags = const <List<String>>[],
+                }) async {},
+          ),
+        );
+
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        );
+        final session = container.read(relaySessionProvider.notifier);
+        session.debugAttachSocketForTest(
+          _RecordingRelaySocket(
+            publishedEvents,
+            session.debugHandleSocketMessageForTest,
+          ),
+        );
+
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), '@hel');
+        await tester.pumpAndSettle();
+        expect(find.text('Helper Bot'), findsNothing);
+
+        await tester.enterText(find.byType(TextField), 'hello');
+        await tester.tap(find.byIcon(LucideIcons.arrowUp));
+        await tester.pumpAndSettle();
+
+        expect(
+          publishedEvents.where((event) => event['kind'] == 9000),
+          isEmpty,
+        );
+      },
+    );
 
     testWidgets(
       'renders chips only for selected agents outside code and composition',
