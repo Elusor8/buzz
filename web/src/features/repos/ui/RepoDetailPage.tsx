@@ -8,12 +8,13 @@ import {
   Users,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { toast } from "sonner";
 
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { relativeTime } from "@/shared/lib/relative-time";
+import { truncatePubkey } from "@/shared/lib/pubkey";
 import { useRepoRefs } from "../use-repo-refs";
 import { useRepo } from "../use-repos";
 import {
@@ -112,6 +113,7 @@ type Tab = "code" | "commits";
 
 function RepoTabs({
   repoId,
+  owner,
   treeEntries,
   treeLoading,
   commits,
@@ -121,6 +123,7 @@ function RepoTabs({
   preview,
 }: {
   repoId: string;
+  owner: string;
   treeEntries: TreeEntry[] | undefined;
   treeLoading: boolean;
   commits: CommitInfo[] | undefined;
@@ -166,6 +169,7 @@ function RepoTabs({
             entries={treeEntries}
             isLoading={treeLoading}
             repoId={repoId}
+            owner={owner}
             preview={preview}
           />
           <RepoReadmeSection readme={readme} isLoading={readmeLoading} />
@@ -180,6 +184,7 @@ function RepoTabs({
 
 export function RepoDetailPage() {
   const { repoId } = useParams({ from: "/repos/$repoId" });
+  const { owner: ownerParam } = useSearch({ from: "/repos/$repoId" });
   const preview =
     import.meta.env.DEV &&
     new URLSearchParams(window.location.search).get("preview") ===
@@ -190,7 +195,7 @@ export function RepoDetailPage() {
     data: repo,
     isLoading,
     error,
-  } = useRepo(repoId, {
+  } = useRepo(repoId, ownerParam, {
     preview: showMockRepo,
   });
   const { data: refs, isLoading: refsLoading } = useRepoRefs(repoId, {
@@ -295,7 +300,11 @@ export function RepoDetailPage() {
             </p>
           )}
           <p className="mt-2 text-xs text-black/50 dark:text-white/50">
-            Updated {relativeTime(repo.createdAt)}
+            Owner{" "}
+            <span className="font-mono" title={repo.owner}>
+              {truncatePubkey(repo.owner)}
+            </span>
+            {" · "}Updated {relativeTime(repo.createdAt)}
           </p>
         </div>
 
@@ -315,6 +324,7 @@ export function RepoDetailPage() {
         {/* Tabs */}
         <RepoTabs
           repoId={repoId}
+          owner={owner}
           treeEntries={treeEntries}
           treeLoading={treeLoading}
           commits={commits}
