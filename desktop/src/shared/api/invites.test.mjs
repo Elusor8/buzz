@@ -1,34 +1,42 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import test from "node:test";
 
-import { getJoinPolicy, mintInvite } from "./invites.ts";
+import {
+  acceptJoinPolicy,
+  claimInvite,
+  getJoinPolicy,
+  mintInvite,
+} from "./invites.ts";
 
-function withFetch(response, run) {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => {
-    assert.equal(url, "https://relay.example/api/join-policy");
-    return response;
+function withNativeJoinPolicy(result, run) {
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        assert.equal(command, "fetch_join_policy");
+        assert.deepEqual(args, { relayUrl: "wss://relay.example" });
+        return result instanceof Error
+          ? Promise.reject(result)
+          : Promise.resolve(result);
+      },
+    },
   };
   return Promise.resolve(run()).finally(() => {
-    globalThis.fetch = originalFetch;
+    globalThis.window = previousWindow;
   });
 }
 
 test("getJoinPolicy maps relay-hosted Markdown and age requirements", async () => {
-  await withFetch(
-    new Response(
-      JSON.stringify({
-        policy: {
-          terms_markdown: "# Terms",
-          privacy_markdown: "# Privacy",
-          age_attestation_required: true,
-          version: "policy-v1",
-        },
-      }),
-      { status: 200 },
-    ),
+  await withNativeJoinPolicy(
+    {
+      terms_markdown: "# Terms",
+      privacy_markdown: "# Privacy",
+      age_attestation_required: true,
+      version: "policy-v1",
+    },
     async () => {
-      assert.deepEqual(await getJoinPolicy("wss://relay.example", "webview"), {
+      assert.deepEqual(await getJoinPolicy("wss://relay.example"), {
         termsMarkdown: "# Terms",
         privacyMarkdown: "# Privacy",
         ageAttestationRequired: true,
@@ -39,46 +47,28 @@ test("getJoinPolicy maps relay-hosted Markdown and age requirements", async () =
 });
 
 test("getJoinPolicy preserves opt-in behavior for unconfigured and older relays", async () => {
-  await withFetch(new Response(JSON.stringify({}), { status: 200 }), async () =>
-    assert.equal(await getJoinPolicy("wss://relay.example", "webview"), null),
-  );
-  await withFetch(new Response(null, { status: 404 }), async () =>
-    assert.equal(await getJoinPolicy("wss://relay.example", "webview"), null),
+  await withNativeJoinPolicy(null, async () =>
+    assert.equal(await getJoinPolicy("wss://relay.example"), null),
   );
 });
 
 test("getJoinPolicy fails closed on a policy endpoint error", async () => {
-  await withFetch(new Response(null, { status: 503 }), async () =>
-    assert.rejects(getJoinPolicy("wss://relay.example", "webview"), /HTTP 503/),
+  await withNativeJoinPolicy(new Error("HTTP 503"), async () =>
+    assert.rejects(getJoinPolicy("wss://relay.example"), /HTTP 503/),
   );
 });
 
-test("getJoinPolicy maps the native command response", async () => {
-  const previousWindow = globalThis.window;
-  globalThis.window = {
-    __TAURI_INTERNALS__: {
-      invoke(command, args) {
-        assert.equal(command, "fetch_join_policy");
-        assert.deepEqual(args, { relayUrl: "wss://relay.example" });
-        return Promise.resolve({
-          terms_markdown: "# Terms",
-          privacy_markdown: "# Privacy",
-          age_attestation_required: true,
-          version: "policy-v1",
-        });
-      },
-    },
+test("getJoinPolicy never fetches through the webview", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("webview fetch was not expected");
   };
-
   try {
-    assert.deepEqual(await getJoinPolicy("wss://relay.example", "native"), {
-      termsMarkdown: "# Terms",
-      privacyMarkdown: "# Privacy",
-      ageAttestationRequired: true,
-      version: "policy-v1",
-    });
+    await withNativeJoinPolicy(null, async () =>
+      assert.equal(await getJoinPolicy("wss://relay.example"), null),
+    );
   } finally {
-    globalThis.window = previousWindow;
+    globalThis.fetch = originalFetch;
   }
 });
 
@@ -205,6 +195,50 @@ test("mintInvite omits max_uses when not provided (unlimited default)", async ()
     } finally {
       globalThis.fetch = originalFetch;
     }
+  } finally {
+    teardownTauriStubs();
+  }
+});
+
+// --- invite POSTs refuse redirects ---
+
+async function withRedirectingRelay(run) {
+  const targetHits = [];
+  const target = http.createServer((req, res) => {
+    targetHits.push(req.url);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ receipt: "from-target", status: "joined" }));
+  });
+  await new Promise((resolve) => target.listen(0, "127.0.0.1", resolve));
+  const targetPort = target.address().port;
+  const relay = http.createServer((req, res) => {
+    res.writeHead(307, {
+      location: `http://127.0.0.1:${targetPort}${req.url}`,
+    });
+    res.end();
+  });
+  await new Promise((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  try {
+    await run(`ws://127.0.0.1:${relay.address().port}`);
+    assert.deepEqual(targetHits, []);
+  } finally {
+    relay.close();
+    target.close();
+  }
+}
+
+test("acceptJoinPolicy rejects a redirect instead of following it", async () => {
+  await withRedirectingRelay((relayWsUrl) =>
+    assert.rejects(acceptJoinPolicy(relayWsUrl, "code", "v1", false)),
+  );
+});
+
+test("claimInvite rejects a redirect instead of following it", async () => {
+  setupTauriStubs("https://unused.example");
+  try {
+    await withRedirectingRelay((relayWsUrl) =>
+      assert.rejects(claimInvite(relayWsUrl, "code")),
+    );
   } finally {
     teardownTauriStubs();
   }

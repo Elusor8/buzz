@@ -89,6 +89,9 @@ async function invitePost<T>(
       "Content-Type": "application/json",
     },
     body,
+    // The claim target comes from an invite, so its host must not be able to
+    // bounce this request onto another address.
+    redirect: "error",
     signal: AbortSignal.timeout(INVITE_REQUEST_TIMEOUT_MS),
   });
   const json = (await response.json().catch(() => ({}))) as Record<
@@ -127,10 +130,15 @@ export function isJoinPolicyDiscoveryCandidate(relayWsUrl: string): boolean {
   }
 }
 
-/** Fetch relay-hosted policy content for any join surface. */
+/**
+ * Fetch relay-hosted policy content for any join surface.
+ *
+ * Always uses the native command: the relay URL usually comes from a pasted
+ * invite, and the native client refuses redirects so the invite's host cannot
+ * steer the request onto another address.
+ */
 export async function getJoinPolicy(
   relayWsUrl: string,
-  transport: "native" | "webview",
 ): Promise<JoinPolicy | null> {
   type RawJoinPolicy = {
     terms_markdown?: string;
@@ -138,24 +146,9 @@ export async function getJoinPolicy(
     age_attestation_required: boolean;
     version: string;
   };
-  let raw: RawJoinPolicy | null;
-  if (transport === "native") {
-    raw = await invokeTauri<RawJoinPolicy | null>("fetch_join_policy", {
-      relayUrl: relayWsUrl,
-    });
-  } else {
-    const base = relayHttpFromWs(relayWsUrl);
-    const response = await fetch(`${base.replace(/\/+$/, "")}/api/join-policy`);
-    // Relays predating join-policy support have no configured policy.
-    if (response.status === 404) return null;
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    raw =
-      (
-        (await response.json()) as {
-          policy?: RawJoinPolicy;
-        }
-      ).policy ?? null;
-  }
+  const raw = await invokeTauri<RawJoinPolicy | null>("fetch_join_policy", {
+    relayUrl: relayWsUrl,
+  });
   return raw
     ? {
         termsMarkdown: raw.terms_markdown,
@@ -184,6 +177,7 @@ export async function acceptJoinPolicy(
         policy_version: policyVersion,
         age_confirmed: ageConfirmed,
       }),
+      redirect: "error",
     },
   );
   if (!response.ok) throw new Error(`HTTP ${response.status}`);

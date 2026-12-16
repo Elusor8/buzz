@@ -3688,6 +3688,12 @@ test("denied on relay A then paste relay B invite URL switches community to B", 
     {
       relayRequiresMembership: true,
       relayRole: null,
+      joinPolicy: {
+        terms_markdown: "# Terms",
+        privacy_markdown: "# Privacy",
+        age_attestation_required: true,
+        version: "policy-v1",
+      },
     },
     { skipOnboardingSeed: true },
   );
@@ -3712,20 +3718,6 @@ test("denied on relay A then paste relay B invite URL switches community to B", 
   const relayBUrl = "wss://relay-b.example.com";
   const relayBHttpUrl = "https://relay-b.example.com";
   const policyReceipt = "relay-signed-policy-receipt";
-  await page.route(`${relayBHttpUrl}/api/join-policy`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        policy: {
-          terms_markdown: "# Terms",
-          privacy_markdown: "# Privacy",
-          age_attestation_required: true,
-          version: "policy-v1",
-        },
-      }),
-    });
-  });
   await page.route(
     `${relayBHttpUrl}/api/invites/accept-policy`,
     async (route) => {
