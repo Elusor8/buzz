@@ -2690,4 +2690,378 @@ mod tests {
             .expect("read role after restore");
         assert_eq!(restored.as_deref(), Some("owner"));
     }
+
+    async fn active_role(
+        pool: &PgPool,
+        community: CommunityId,
+        channel_id: Uuid,
+        pubkey: &[u8],
+    ) -> Option<String> {
+        get_member_role(pool, community, channel_id, pubkey)
+            .await
+            .expect("read active member role")
+    }
+
+    fn assert_not_bot(role: Option<&str>, what: &str) {
+        assert!(
+            role != Some("bot"),
+            "{what}: active role is bot, which clients present as an automated agent (got {role:?})"
+        );
+    }
+
+    /// Open-channel self-add must not persist `bot` for a caller who is not an
+    /// active owner or admin. `bot` is outside `is_elevated`, so the open-channel
+    /// branch stores the requested role for anyone who is not already active.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bot_role_grant_open_self_add_does_not_persist_bot() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let attacker = random_pubkey();
+        for pk in [&owner, &attacker] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "bot-self-add",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create open channel");
+
+        let res = add_member(
+            &pool,
+            community,
+            channel.id,
+            &attacker,
+            MemberRole::Bot,
+            Some(&attacker),
+        )
+        .await;
+        let role = active_role(&pool, community, channel.id, &attacker).await;
+        assert_not_bot(
+            role.as_deref(),
+            &format!("open-channel self-add (add_member result: {res:?})"),
+        );
+    }
+
+    /// A non-member of an open channel must not be able to appoint another
+    /// not-yet-active key to `bot`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bot_role_grant_open_third_party_does_not_persist_bot() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let attacker = random_pubkey();
+        let target = random_pubkey();
+        for pk in [&owner, &attacker, &target] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "bot-third-party",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create open channel");
+
+        let res = add_member(
+            &pool,
+            community,
+            channel.id,
+            &target,
+            MemberRole::Bot,
+            Some(&attacker),
+        )
+        .await;
+        let role = active_role(&pool, community, channel.id, &target).await;
+        assert_not_bot(
+            role.as_deref(),
+            &format!("open-channel third-party add (add_member result: {res:?})"),
+        );
+    }
+
+    /// An active plain member of an open channel must not appoint a new key to `bot`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bot_role_grant_open_member_cannot_appoint_new_bot() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let member = random_pubkey();
+        let target = random_pubkey();
+        for pk in [&owner, &member, &target] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "bot-member-appoints",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create open channel");
+        add_member(
+            &pool,
+            community,
+            channel.id,
+            &member,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("owner adds a plain member");
+
+        let res = add_member(
+            &pool,
+            community,
+            channel.id,
+            &target,
+            MemberRole::Bot,
+            Some(&member),
+        )
+        .await;
+        let role = active_role(&pool, community, channel.id, &target).await;
+        assert_not_bot(
+            role.as_deref(),
+            &format!("plain member appointing a new bot (add_member result: {res:?})"),
+        );
+    }
+
+    /// Soft-removed rows are not active authority. Rejoining an open channel
+    /// must not restore or grant `bot` unless the actor is an active owner/admin.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bot_role_grant_open_reactivation_does_not_persist_bot() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let attacker = random_pubkey();
+        for pk in [&owner, &attacker] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "bot-reactivate",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create open channel");
+        add_member(
+            &pool,
+            community,
+            channel.id,
+            &attacker,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("owner adds attacker");
+        remove_member(&pool, community, channel.id, &attacker, &owner)
+            .await
+            .expect("owner removes attacker");
+        assert_eq!(
+            active_role(&pool, community, channel.id, &attacker)
+                .await
+                .as_deref(),
+            None,
+            "removed member must not stay active"
+        );
+
+        let res = add_member(
+            &pool,
+            community,
+            channel.id,
+            &attacker,
+            MemberRole::Bot,
+            Some(&attacker),
+        )
+        .await;
+        let role = active_role(&pool, community, channel.id, &attacker).await;
+        assert_not_bot(
+            role.as_deref(),
+            &format!("reactivation self-add (add_member result: {res:?})"),
+        );
+    }
+
+    /// Owners can still designate a bot. The guard is about who may grant the
+    /// role, not about forbidding the role itself.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bot_role_grant_owner_can_appoint_bot() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let bot = random_pubkey();
+        for pk in [&owner, &bot] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "bot-owner-grant",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create open channel");
+
+        add_member(
+            &pool,
+            community,
+            channel.id,
+            &bot,
+            MemberRole::Bot,
+            Some(&owner),
+        )
+        .await
+        .expect("owner may grant bot");
+        assert_eq!(
+            active_role(&pool, community, channel.id, &bot)
+                .await
+                .as_deref(),
+            Some("bot")
+        );
+    }
+
+    /// An already-active plain member must not change their own role to `bot`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bot_role_grant_active_member_cannot_self_promote_to_bot() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let member = random_pubkey();
+        for pk in [&owner, &member] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "bot-self-promote",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create open channel");
+        add_member(
+            &pool,
+            community,
+            channel.id,
+            &member,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("owner adds member");
+
+        let res = add_member(
+            &pool,
+            community,
+            channel.id,
+            &member,
+            MemberRole::Bot,
+            Some(&member),
+        )
+        .await;
+        let role = active_role(&pool, community, channel.id, &member).await;
+        assert_not_bot(
+            role.as_deref(),
+            &format!("active member self-promotion (add_member result: {res:?})"),
+        );
+    }
+
+    /// Private channels already refuse a non-member write. A `bot` role on that
+    /// path must not land either.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bot_role_grant_private_non_member_cannot_persist_bot() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let outsider = random_pubkey();
+        for pk in [&owner, &outsider] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "bot-private-outsider",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create private channel");
+
+        let res = add_member(
+            &pool,
+            community,
+            channel.id,
+            &outsider,
+            MemberRole::Bot,
+            Some(&outsider),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "private-channel outsider self-add must be refused, got {res:?}"
+        );
+        assert_not_bot(
+            active_role(&pool, community, channel.id, &outsider)
+                .await
+                .as_deref(),
+            "private-channel outsider self-add",
+        );
+    }
 }
