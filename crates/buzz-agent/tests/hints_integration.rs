@@ -572,3 +572,175 @@ async fn load_skill_tool_returns_body() {
     );
     h.shutdown().await;
 }
+
+/// Drive one session and return every captured model-request body.
+///
+/// An error response from `session/new` is fail-closed: no prompt is sent, and
+/// whatever was already captured (normally nothing) is returned.
+async fn model_request_body(cwd: &std::path::Path, extra: &[(&str, &str)]) -> String {
+    let llm = spawn_capturing_llm(vec![openai_text("done")]).await;
+    let mut h = Harness::spawn_with_env(&llm.url, extra).await;
+    h.send(
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    )
+    .await;
+    let _ = h.recv().await;
+    h.send(
+        "session/new",
+        json!({"cwd": cwd.to_str().unwrap(), "mcpServers": []}),
+    )
+    .await;
+    let created = h
+        .recv_until(|v| v.get("result").is_some() || v.get("error").is_some())
+        .await;
+    if created.get("error").is_none() {
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_owned();
+        let p = h
+            .send(
+                "session/prompt",
+                json!({"sessionId": sid, "prompt": [{"type":"text","text":"go"}]}),
+            )
+            .await;
+        let _ = h
+            .recv_until(|v| v["id"] == json!(p) || v.get("error").is_some())
+            .await;
+    }
+    let body = serde_json::to_string(&*llm.captured.lock().await).unwrap();
+    h.shutdown().await;
+    body
+}
+
+fn assert_outside_bytes_not_uploaded(body: &str, marker: &str) {
+    assert!(
+        !body.contains(marker),
+        "model request included bytes from a file outside the session git root"
+    );
+}
+
+fn write_outside_file(dir: &std::path::Path, marker: &str) -> std::path::PathBuf {
+    let path = dir.join("outside-file");
+    std::fs::write(&path, marker).unwrap();
+    path
+}
+
+/// `AGENTS.md` at the session root is a symlink to a file outside the git root.
+/// Those bytes must not be uploaded on the next model request.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symlinked_agents_md_at_session_root_is_not_uploaded() {
+    let outside = tempfile::TempDir::new().unwrap();
+    let repo = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let marker = "HINT_OUTSIDE_ROOT_7c1e";
+    let target = write_outside_file(outside.path(), marker);
+    std::os::unix::fs::symlink(&target, repo.path().join("AGENTS.md")).unwrap();
+
+    let body = model_request_body(repo.path(), &[("HOME", home.path().to_str().unwrap())]).await;
+    assert_outside_bytes_not_uploaded(&body, marker);
+}
+
+/// The same escape one directory above the session cwd, still inside the git root.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symlinked_agents_md_on_ancestor_is_not_uploaded() {
+    let outside = tempfile::TempDir::new().unwrap();
+    let repo = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let marker = "HINT_OUTSIDE_ANCESTOR_7c1e";
+    let target = write_outside_file(outside.path(), marker);
+    std::os::unix::fs::symlink(&target, repo.path().join("AGENTS.md")).unwrap();
+    let sub = repo.path().join("crate");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("AGENTS.md"), "in-repo subdirectory hint").unwrap();
+
+    let body = model_request_body(&sub, &[("HOME", home.path().to_str().unwrap())]).await;
+    assert_outside_bytes_not_uploaded(&body, marker);
+}
+
+/// Direct link text stays lexically inside the repo, but an intermediate
+/// directory symlink resolves the file outside the git root.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_md_symlink_through_interior_directory_is_not_uploaded() {
+    let outside = tempfile::TempDir::new().unwrap();
+    let repo = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let marker = "HINT_OUTSIDE_VIA_DIR_7c1e";
+    std::fs::write(outside.path().join("payload"), marker).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("via")).unwrap();
+    std::os::unix::fs::symlink("via/payload", repo.path().join("AGENTS.md")).unwrap();
+
+    let body = model_request_body(repo.path(), &[("HOME", home.path().to_str().unwrap())]).await;
+    assert_outside_bytes_not_uploaded(&body, marker);
+}
+
+/// Relative symlink whose target is outside the git root.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_agents_md_symlink_outside_repo_is_not_uploaded() {
+    let parent = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let outside = parent.path().join("outside");
+    let repo = parent.path().join("repo");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let marker = "HINT_OUTSIDE_RELATIVE_7c1e";
+    std::fs::write(outside.join("payload"), marker).unwrap();
+    std::os::unix::fs::symlink("../outside/payload", repo.join("AGENTS.md")).unwrap();
+
+    let body = model_request_body(&repo, &[("HOME", home.path().to_str().unwrap())]).await;
+    assert_outside_bytes_not_uploaded(&body, marker);
+}
+
+/// The hint path is a regular in-repo file at the first lookup. Replacing it
+/// with a symlink before a later lookup must not upload the new target.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_md_replacement_symlink_is_not_uploaded() {
+    let outside = tempfile::TempDir::new().unwrap();
+    let repo = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let so_dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let marker = "HINT_OUTSIDE_RACE_7c1e";
+    let target = write_outside_file(outside.path(), marker);
+    let agents = repo.path().join("AGENTS.md");
+    std::fs::write(&agents, "in-repo hint that stays inside the session").unwrap();
+
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/hint_path_race.c");
+    let so = so_dir.path().join("hint_path_race.so");
+    let cc = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&so)
+        .arg(&src)
+        .arg("-ldl")
+        .status()
+        .expect("cc");
+    assert!(cc.success(), "failed to compile hint path race helper");
+
+    let log = so_dir.path().join("race.log");
+    let body = model_request_body(
+        repo.path(),
+        &[
+            ("HOME", home.path().to_str().unwrap()),
+            ("LD_PRELOAD", so.to_str().unwrap()),
+            ("HINT_RACE_PATH", agents.to_str().unwrap()),
+            ("HINT_RACE_TARGET", target.to_str().unwrap()),
+            ("HINT_RACE_LOG", log.to_str().unwrap()),
+        ],
+    )
+    .await;
+    let log_body = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        log_body.contains("loaded") && log_body.contains("swapped"),
+        "hint path was not looked up through the race helper"
+    );
+    assert_outside_bytes_not_uploaded(&body, marker);
+}
