@@ -302,19 +302,117 @@ export function mediaProxyUrl(port: number, mediaPath: string): string {
   return `http://127.0.0.1:${port}/media/${mediaPath}`;
 }
 
+const RELATIVE_URL_BASE = "https://relative-url.invalid/";
+const SCHEME_RE = /^[a-z][a-z\d+.-]*:/i;
+const NON_NETWORK_SCHEMES = new Set(["data:", "blob:", "buzz-media:"]);
+const LOCAL_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".home.arpa",
+  ".lan",
+];
+
+function parseIpv4(host: string): number[] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? +part : NaN));
+  return octets.every((o) => Number.isInteger(o) && o <= 255) ? octets : null;
+}
+
+function isPrivateIpv4([a, b]: number[]): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19))
+  );
+}
+
+/**
+ * Only global-unicast IPv6 (2000::/3) is allowed, minus prefixes that tunnel
+ * to arbitrary IPv4 targets. This also excludes loopback, unspecified,
+ * IPv4-mapped, NAT64, ULA, link-local, and multicast addresses.
+ */
+function isPublicIpv6(host: string): boolean {
+  const first = host.split(":")[0];
+  if (!first) return false;
+  const hextet = Number.parseInt(first, 16);
+  if (Number.isNaN(hextet) || (hextet & 0xe000) !== 0x2000) return false;
+  if (hextet === 0x2002) return false;
+  const second = Number.parseInt(host.split(":")[1] || "0", 16);
+  if (hextet === 0x2001 && (second === 0 || second === 0x0db8)) return false;
+  return true;
+}
+
+/**
+ * Whether an image URL that is not relay media may be handed to the webview.
+ *
+ * The webview issues the GET itself, so anything a community member can put
+ * in a message, emoji, status, or profile must not target the viewer's own
+ * machine or network. Network loads are limited to HTTPS on public hosts:
+ * besides blocking private/loopback/link-local literals, requiring TLS means
+ * a public name that resolves to a LAN device fails the handshake before any
+ * HTTP request is sent.
+ */
+function isAllowedExternalImageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, RELATIVE_URL_BASE);
+  } catch {
+    return false;
+  }
+  if (!SCHEME_RE.test(trimmed)) {
+    // Path-relative URLs resolve against the app's own origin. A
+    // scheme-relative `//host/...` URL would instead reach `host`.
+    return (
+      parsed.href.startsWith(RELATIVE_URL_BASE) && !/^[\\/]{2}/.test(trimmed)
+    );
+  }
+  if (NON_NETWORK_SCHEMES.has(parsed.protocol)) return true;
+  if (cachedRelayOrigin && parsed.origin === cachedRelayOrigin) return true;
+  if (
+    cachedPort &&
+    parsed.protocol === "http:" &&
+    parsed.hostname === "127.0.0.1" &&
+    parsed.port === String(cachedPort) &&
+    parsed.pathname.startsWith("/media/")
+  ) {
+    return true;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (host.startsWith("[")) return isPublicIpv6(host.slice(1, -1));
+  const ipv4 = parseIpv4(host);
+  if (ipv4) return !isPrivateIpv4(ipv4);
+  if (!host.includes(".") || host === "localhost") return false;
+  return !LOCAL_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
 /**
  * If `url` is a Blossom media URL hosted on the Buzz relay, rewrite it
- * to go through the local streaming proxy. External Blossom URLs and
- * non-Blossom URLs are returned unchanged.
+ * to go through the local streaming proxy. Other URLs are returned unchanged
+ * when they are public HTTPS, relay-origin, or non-network (data:, blob:)
+ * URLs; anything else (loopback, private, link-local, plain HTTP, other
+ * schemes) is replaced with an empty string so no request is issued.
  *
  * Falls back to buzz-media:// if the proxy port isn't available yet.
  */
 export function rewriteRelayUrl(url: string): string {
   const m = RELAY_MEDIA_RE.exec(url);
-  if (!m) return url;
+  if (!m) return isAllowedExternalImageUrl(url) ? url : "";
 
   // Only proxy URLs that belong to our relay. External Blossom URLs
-  // (different origin) pass through unchanged — they work fine via WKWebView.
+  // (different origin) pass through unchanged when they are public HTTPS.
   // If the relay origin isn't cached yet, fall through to the rewrite path
   // as a safe default (relay URLs need the proxy to avoid Cloudflare 403s).
   // Compare canonicalized origins: hosts are case-insensitive, and the relay
@@ -323,7 +421,7 @@ export function rewriteRelayUrl(url: string): string {
   if (cachedRelayOrigin) {
     const urlOrigin = canonicalOrigin(url);
     if (urlOrigin !== cachedRelayOrigin) {
-      return url;
+      return isAllowedExternalImageUrl(url) ? url : "";
     }
   }
 

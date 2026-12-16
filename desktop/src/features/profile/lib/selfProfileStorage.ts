@@ -227,6 +227,7 @@ export function resolveAvatarDataUrl(
 export async function fetchAvatarDataUrl(
   avatarProxyUrl: string,
 ): Promise<string | null> {
+  if (!avatarProxyUrl) return null;
   try {
     const response = await fetch(avatarProxyUrl);
     if (!response.ok) return null;

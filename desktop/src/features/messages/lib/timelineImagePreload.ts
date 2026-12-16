@@ -10,7 +10,8 @@ import type { TimelineMessage } from "../types";
 export function timelineImageUrls(message: TimelineMessage): string[] {
   const urls = new Set<string>();
   const add = (url: string | null | undefined) => {
-    if (url) urls.add(rewriteRelayUrl(url));
+    const resolved = url ? rewriteRelayUrl(url) : "";
+    if (resolved) urls.add(resolved);
   };
 
   add(message.avatarUrl);

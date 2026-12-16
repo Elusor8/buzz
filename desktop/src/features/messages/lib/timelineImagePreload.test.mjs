@@ -59,6 +59,35 @@ test("timelineImageUrls warms chrome images but leaves attachments lazy", () => 
   assert.ok(!urls.includes("https://example.com/three.jpg"));
 });
 
+test("timelineImageUrls omits external HTTP images but keeps HTTPS images", () => {
+  const urls = timelineImageUrls(
+    message({
+      avatarUrl: "http://example.com/avatar.jpg",
+      tags: [
+        [
+          "imeta",
+          "url https://example.com/movie.mp4",
+          "m video/mp4",
+          "image http://example.com/poster.jpg",
+          "thumb http://example.com/thumb.jpg",
+        ],
+        ["emoji", "party", "http://example.com/party.png"],
+        ["emoji", "wave", "https://example.com/wave.png"],
+      ],
+      reactions: [
+        {
+          emoji: ":party:",
+          emojiUrl: "http://example.com/reaction.png",
+          count: 1,
+          users: [],
+        },
+      ],
+    }),
+  );
+
+  assert.deepEqual(urls, ["https://example.com/wave.png"]);
+});
+
 test("timelineImageUrls deduplicates chrome image URLs", () => {
   const url = "https://example.com/same.png";
   assert.deepEqual(
