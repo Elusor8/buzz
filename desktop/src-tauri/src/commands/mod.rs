@@ -36,6 +36,7 @@ mod media_upload_progress;
 #[cfg(feature = "mesh-llm")]
 pub(crate) mod mesh_llm;
 mod messages;
+mod nip05_verify;
 mod notifications;
 mod observer_archive;
 mod os_idle;

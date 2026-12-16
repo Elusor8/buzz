@@ -4,6 +4,7 @@ use buzz_core_pkg::PresenceStatus;
 use serde_json::Value;
 use tauri::State;
 
+use super::nip05_verify::verified_nip05_handles;
 use crate::{
     app_state::AppState,
     events,
@@ -29,11 +30,8 @@ pub async fn get_profile(state: State<'_, AppState>) -> Result<ProfileInfo, Stri
     )
     .await?;
 
-    Ok(events
-        .first()
-        .map(nostr_convert::profile_info_from_event)
-        .transpose()?
-        .unwrap_or_else(|| empty_profile_info(&current_pubkey_hex_unwrap(&state))))
+    let pubkey = current_pubkey_hex_unwrap(&state);
+    verified_profile_info(&state, events.first(), &pubkey).await
 }
 
 #[tauri::command]
@@ -91,11 +89,8 @@ pub async fn update_profile(
     )
     .await?;
 
-    Ok(events
-        .first()
-        .map(nostr_convert::profile_info_from_event)
-        .transpose()?
-        .unwrap_or_else(|| empty_profile_info(&current_pubkey_hex_unwrap(&state))))
+    let pubkey = current_pubkey_hex_unwrap(&state);
+    verified_profile_info(&state, events.first(), &pubkey).await
 }
 
 #[tauri::command]
@@ -140,11 +135,16 @@ pub async fn update_profile_at_relay(
     submit_event_at_with_keys(builder, &state, &api_base_url, &signer).await?;
 
     let events = query_relay_at_with_keys(&state, &api_base_url, &[filter], &signer, None).await?;
-    Ok(events
-        .first()
-        .map(nostr_convert::profile_info_from_event)
-        .transpose()?
-        .unwrap_or_else(|| empty_profile_info(&expected_pubkey)))
+    let Some(event) = events.first() else {
+        return Ok(empty_profile_info(&expected_pubkey));
+    };
+    let mut profile = nostr_convert::profile_info_from_event(event)?;
+    if relay_http_base_url(&relay_url) == crate::relay::relay_api_base_url_with_override(&state) {
+        profile.nip05_handle = verified_nip05_handles(&state, &[event])
+            .await
+            .remove(&profile.pubkey);
+    }
+    Ok(profile)
 }
 
 fn build_deferred_profile_event(
@@ -197,11 +197,22 @@ pub async fn get_user_profile(
     )
     .await?;
 
-    Ok(events
-        .first()
-        .map(nostr_convert::profile_info_from_event)
-        .transpose()?
-        .unwrap_or_else(|| empty_profile_info(&target)))
+    verified_profile_info(&state, events.first(), &target).await
+}
+
+async fn verified_profile_info(
+    state: &AppState,
+    event: Option<&nostr::Event>,
+    fallback_pubkey: &str,
+) -> Result<ProfileInfo, String> {
+    let Some(event) = event else {
+        return Ok(empty_profile_info(fallback_pubkey));
+    };
+    let mut profile = nostr_convert::profile_info_from_event(event)?;
+    profile.nip05_handle = verified_nip05_handles(state, &[event])
+        .await
+        .remove(&profile.pubkey);
+    Ok(profile)
 }
 
 #[tauri::command]
@@ -224,7 +235,26 @@ pub async fn get_users_batch(
     )
     .await?;
 
-    Ok(nostr_convert::users_batch_from_events(&events, &pubkeys))
+    let mut response = nostr_convert::users_batch_from_events(&events, &pubkeys);
+    let mut verified = verified_nip05_handles(&state, &latest_events(&events)).await;
+    for (pubkey, summary) in response.profiles.iter_mut() {
+        summary.nip05_handle = verified.remove(pubkey);
+    }
+    Ok(response)
+}
+
+/// The newest kind:0 per author, matching `users_batch_from_events`.
+fn latest_events(events: &[nostr::Event]) -> Vec<&nostr::Event> {
+    let mut latest: HashMap<nostr::PublicKey, &nostr::Event> = HashMap::new();
+    for event in events {
+        match latest.get(&event.pubkey) {
+            Some(prev) if event.created_at <= prev.created_at => {}
+            _ => {
+                latest.insert(event.pubkey, event);
+            }
+        }
+    }
+    latest.into_values().collect()
 }
 
 #[tauri::command]
@@ -299,7 +329,9 @@ pub async fn search_users(
         // relay honors `page`→offset for this non-search kind:0 listing). The
         // raw `events.len()` is the correct fullness signal — `list_user_search_results`
         // dedupes/truncates, so its output length can undercount a full page.
-        let mut response = nostr_convert::list_user_search_results(&events, max);
+        let verified = verified_nip05_handles(&state, &latest_events(&events)).await;
+        let mut response =
+            nostr_convert::list_user_search_results_with_handles(&events, max, &verified);
         if events.len() >= max {
             response.next_cursor = Some((page + 1).to_string());
         }
@@ -327,7 +359,9 @@ pub async fn search_users(
     // message search uses (see `build_search_messages_filter`).
     let events = query_relay(&state, &[build_user_search_filter(trimmed, max, page)]).await?;
 
-    let mut response = nostr_convert::rank_user_search_results(&events, trimmed, max);
+    let verified = verified_nip05_handles(&state, &latest_events(&events)).await;
+    let mut response =
+        nostr_convert::rank_user_search_results_with_handles(&events, trimmed, max, &verified);
     if events.len() >= max {
         response.next_cursor = Some((page + 1).to_string());
     }

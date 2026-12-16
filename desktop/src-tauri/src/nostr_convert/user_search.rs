@@ -8,6 +8,8 @@ use crate::models::{SearchUsersResponse, UserSearchResultInfo};
 use super::profile_valid_oa_owner_pubkey;
 
 /// Convert a single kind:0 event to a [`UserSearchResultInfo`].
+///
+/// `nip05_handle` is always `None` here; the claimed handle is unverified.
 pub fn user_search_result_from_event(ev: &Event) -> UserSearchResultInfo {
     let v: Value = serde_json::from_str(&ev.content).unwrap_or(Value::Null);
     let owner_pubkey = profile_valid_oa_owner_pubkey(ev);
@@ -19,7 +21,7 @@ pub fn user_search_result_from_event(ev: &Event) -> UserSearchResultInfo {
             .or_else(|| v.get("name").and_then(Value::as_str))
             .map(str::to_string),
         avatar_url: v.get("picture").and_then(Value::as_str).map(str::to_string),
-        nip05_handle: v.get("nip05").and_then(Value::as_str).map(str::to_string),
+        nip05_handle: None,
         is_agent: owner_pubkey.is_some(),
         owner_pubkey,
     }
@@ -36,6 +38,17 @@ pub fn search_users_from_events(events: &[Event]) -> SearchUsersResponse {
 
 /// Convert a default kind:0 page to user-search results for empty-query pickers.
 pub fn list_user_search_results(events: &[Event], limit: usize) -> SearchUsersResponse {
+    list_user_search_results_with_handles(events, limit, &HashMap::new())
+}
+
+/// Like [`list_user_search_results`], attaching handles from
+/// `verified_handles` (pubkey hex → handle the community directory binds to
+/// that pubkey).
+pub fn list_user_search_results_with_handles(
+    events: &[Event],
+    limit: usize,
+    verified_handles: &HashMap<String, String>,
+) -> SearchUsersResponse {
     if limit == 0 {
         return SearchUsersResponse {
             users: Vec::new(),
@@ -51,7 +64,8 @@ pub fn list_user_search_results(events: &[Event], limit: usize) -> SearchUsersRe
             continue;
         }
 
-        let info = user_search_result_from_event(ev);
+        let mut info = user_search_result_from_event(ev);
+        info.nip05_handle = verified_handles.get(&info.pubkey).cloned();
         let key = info.pubkey.to_lowercase();
         let should_replace = match latest_by_pubkey.get(&key) {
             Some((created_at, _)) => ev.created_at > *created_at,
@@ -105,6 +119,18 @@ pub fn rank_user_search_results(
     query: &str,
     limit: usize,
 ) -> SearchUsersResponse {
+    rank_user_search_results_with_handles(events, query, limit, &HashMap::new())
+}
+
+/// Like [`rank_user_search_results`], scoring and attaching handles only from
+/// `verified_handles` (pubkey hex → handle the community directory binds to
+/// that pubkey).
+pub fn rank_user_search_results_with_handles(
+    events: &[Event],
+    query: &str,
+    limit: usize,
+    verified_handles: &HashMap<String, String>,
+) -> SearchUsersResponse {
     let q = query.trim().to_lowercase();
     if q.is_empty() || limit == 0 {
         return SearchUsersResponse {
@@ -124,7 +150,8 @@ pub fn rank_user_search_results(
             continue;
         }
 
-        let info = user_search_result_from_event(ev);
+        let mut info = user_search_result_from_event(ev);
+        info.nip05_handle = verified_handles.get(&info.pubkey).cloned();
         let display = info.display_name.as_deref().unwrap_or("").to_lowercase();
         let nip05 = info.nip05_handle.as_deref().unwrap_or("").to_lowercase();
         let pubkey = info.pubkey.to_lowercase();
