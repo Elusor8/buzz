@@ -5118,6 +5118,110 @@ mod author_gate_tests {
             "an unresolvable channel type must be treated as a DM"
         );
     }
+
+    /// Author-gate outcome for one metadata resolution. `respond_to=anyone` and
+    /// an allowlist that names the stranger must both refuse that stranger
+    /// when the channel has not been authenticated as a non-DM.
+    async fn non_owner_admitted(is_dm: bool) -> (bool, bool) {
+        let cache = cache_with_sibling();
+        let allowlist = HashSet::from([STRANGER.to_string()]);
+        let rest = dummy_rest_client();
+        let anyone = author_allowed(
+            &RespondTo::Anyone,
+            &HashSet::new(),
+            STRANGER,
+            is_dm,
+            &cache,
+            &rest,
+        )
+        .await;
+        let allowlisted = author_allowed(
+            &RespondTo::Allowlist,
+            &allowlist,
+            STRANGER,
+            is_dm,
+            &cache,
+            &rest,
+        )
+        .await;
+        (anyone, allowlisted)
+    }
+
+    fn assert_non_owner_refused(anyone: bool, allowlisted: bool) {
+        assert!(
+            !anyone && !allowlisted,
+            "a non-owner must not be admitted under anyone or allowlist unless the channel is authenticated as a non-DM"
+        );
+    }
+
+    /// Lazy kind:39000 fetch used by the inbound author gate and by setup mode.
+    /// The stub always returns the same body, so a classification cached from
+    /// an unverified response stays poisoned for the second decision.
+    #[tokio::test]
+    async fn unverified_lazy_metadata_must_not_admit_non_owner() {
+        let id = Uuid::new_v4();
+        let response = serde_json::json!([{
+            "kind": buzz_core::kind::KIND_NIP29_GROUP_METADATA,
+            "tags": [["d", id.to_string()], ["name", "notes"], ["t", "stream"]]
+        }]);
+        let (resolver, _requests, server) = lazy_resolver_with_response(response).await;
+
+        let first = is_dm_channel(id, &resolver).await;
+        let (anyone, allowlisted) = non_owner_admitted(first).await;
+        assert_non_owner_refused(anyone, allowlisted);
+
+        // A second event must not reuse an unverified non-DM classification.
+        let second = is_dm_channel(id, &resolver).await;
+        let (anyone, allowlisted) = non_owner_admitted(second).await;
+        assert_non_owner_refused(anyone, allowlisted);
+        server.abort();
+    }
+
+    /// A signed metadata event whose tags no longer match the signature
+    /// (DM marker removed) is the same lie with a leftover signature.
+    #[tokio::test]
+    async fn tampered_metadata_signature_must_not_admit_non_owner() {
+        let id = Uuid::new_v4();
+        let id_string = id.to_string();
+        let keys = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(
+            nostr::Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_METADATA as u16),
+            "",
+        )
+        .tags([
+            nostr::Tag::parse(["d", &id_string]).expect("d tag"),
+            nostr::Tag::parse(["name", "dm"]).expect("name tag"),
+            nostr::Tag::parse(["t", "dm"]).expect("t tag"),
+            nostr::Tag::parse(["hidden"]).expect("hidden tag"),
+        ])
+        .sign_with_keys(&keys)
+        .expect("sign metadata");
+        let mut tampered = serde_json::to_value(&event).expect("serialize metadata");
+        tampered["tags"] =
+            serde_json::json!([["d", id.to_string()], ["name", "notes"], ["t", "stream"]]);
+        let (resolver, _requests, server) =
+            lazy_resolver_with_response(serde_json::json!([tampered])).await;
+
+        let is_dm = is_dm_channel(id, &resolver).await;
+        let (anyone, allowlisted) = non_owner_admitted(is_dm).await;
+        assert_non_owner_refused(anyone, allowlisted);
+        server.abort();
+    }
+
+    /// Startup discovery (`discover_channels` → `merge_discovered_channels`)
+    /// classifies from the same unverified tag list.
+    #[tokio::test]
+    async fn unverified_startup_metadata_must_not_admit_non_owner() {
+        let id = Uuid::new_v4();
+        let meta = serde_json::json!([{
+            "kind": buzz_core::kind::KIND_NIP29_GROUP_METADATA,
+            "tags": [["d", id.to_string()], ["name", "notes"], ["t", "stream"]]
+        }]);
+        let discovered = relay::merge_discovered_channels(vec![id], &meta);
+        let is_dm = is_dm_channel(id, &resolver(discovered)).await;
+        let (anyone, allowlisted) = non_owner_admitted(is_dm).await;
+        assert_non_owner_refused(anyone, allowlisted);
+    }
 }
 
 #[cfg(test)]
