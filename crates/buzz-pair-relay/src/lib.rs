@@ -24,8 +24,12 @@
 //! - **Session cap** — at most 6 accepted EVENTs per connection.
 //! - **Freshness** — `created_at` must be within ±120 s of relay wall-clock.
 //! - **Deduplication** — duplicate event IDs are rejected; dedup entries expire after 300 s.
+//! - **Per-source budgets** — each client address (IPv6 by /64) owns a bounded
+//!   share of the dedup and delivery tables; full tables displace entries
+//!   rather than refusing every client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,11 +79,18 @@ const MAX_EVENTS_PER_CONN: u32 = 6;
 /// Per-#p delivery budget: enough for one full pairing from each direction.
 const MAX_DELIVERED_PER_P: u32 = 12;
 
-/// Dedup vec rejects new events when still at capacity after TTL eviction (fail closed).
+/// Dedup vec size. When full after TTL eviction, an entry from the source
+/// holding the most entries is displaced; new events are never refused.
 const DEDUP_CAP: usize = 1024;
 
-/// Delivered map rejects new #p keys when still at capacity after TTL eviction (fail closed).
+/// Delivered map size. When full after TTL eviction, an entry (without a live
+/// subscriber) from the source holding the most entries is displaced.
 const DELIVERED_MAP_CAP: usize = 4096;
+
+/// Per-source share of `seen_ids` and `delivered`. A source at its share
+/// displaces its own oldest entry, so reconnecting from one address can
+/// neither fill a table nor push out entries another source created.
+const PER_SOURCE_CAP: usize = 128;
 
 /// TTL for entries in `seen_ids` and `delivered`. Entries older than this are
 /// evicted on the next access, keeping both structures bounded over time.
@@ -101,14 +112,74 @@ struct Sub {
     writer_tx: mpsc::Sender<OutMsg>,
 }
 
+struct SeenId {
+    id: [u8; 32],
+    at: tokio::time::Instant,
+    source: IpAddr,
+}
+
+struct Delivered {
+    count: u32,
+    at: tokio::time::Instant,
+    source: IpAddr,
+}
+
+/// Budget key for a client address: IPv4 as-is, IPv6 by /64 (one host
+/// typically controls a whole /64).
+fn source_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
+/// Choose which entry to displace before `source` adds one: its own oldest
+/// entry once it holds `PER_SOURCE_CAP`, otherwise (only when the table is
+/// full) the oldest entry of the source holding the most. `None` means insert
+/// without displacing.
+fn pick_eviction<K: Copy>(
+    candidates: &[(K, IpAddr, tokio::time::Instant)],
+    source: IpAddr,
+    table_full: bool,
+) -> Option<K> {
+    let mut per_source: HashMap<IpAddr, usize> = HashMap::new();
+    for (_, s, _) in candidates {
+        *per_source.entry(*s).or_default() += 1;
+    }
+    let target = if per_source.get(&source).copied().unwrap_or(0) >= PER_SOURCE_CAP {
+        source
+    } else if table_full {
+        per_source
+            .iter()
+            .max_by_key(|(_, n)| **n)
+            .map(|(s, _)| *s)?
+    } else {
+        return None;
+    };
+    candidates
+        .iter()
+        .filter(|(_, s, _)| *s == target)
+        .min_by_key(|(_, _, at)| *at)
+        .map(|(k, _, _)| *k)
+}
+
 pub struct Relay {
     subs: Mutex<Vec<Sub>>,
     conn_count: AtomicU32,
     next_conn_id: AtomicU64,
-    /// Global dedup vec — entries expire after ENTRY_TTL; rejects at DEDUP_CAP after eviction.
-    seen_ids: Mutex<Vec<([u8; 32], tokio::time::Instant)>>,
-    /// Per-#p delivery counter — entries expire after ENTRY_TTL; rejects at DELIVERED_MAP_CAP after eviction.
-    delivered: Mutex<HashMap<[u8; 32], (u32, tokio::time::Instant)>>,
+    /// Global dedup vec — entries expire after ENTRY_TTL; bounded by DEDUP_CAP
+    /// and PER_SOURCE_CAP via displacement.
+    seen_ids: Mutex<Vec<SeenId>>,
+    /// Per-#p delivery counter — entries expire after ENTRY_TTL; bounded by
+    /// DELIVERED_MAP_CAP and PER_SOURCE_CAP via displacement (plus at most one
+    /// entry per live subscriber, which are never displaced).
+    delivered: Mutex<HashMap<[u8; 32], Delivered>>,
 }
 
 impl Default for Relay {
@@ -128,28 +199,37 @@ impl Relay {
         }
     }
 
-    /// Atomically check-and-reserve an event ID. Evicts expired entries first.
-    /// Returns `Ok(true)` if duplicate (already seen), `Ok(false)` if new
-    /// (reserved — caller MUST call `unreserve_id` if delivery fails),
-    /// `Err(())` if at capacity after eviction (fail closed).
-    fn reserve_id(&self, id: &[u8; 32]) -> Result<bool, ()> {
+    /// Atomically check-and-reserve an event ID on behalf of `source`. Evicts
+    /// expired entries first. Returns `true` if duplicate (already seen from
+    /// any source), `false` if new (reserved — caller MUST call
+    /// `unreserve_id` if delivery fails). Never refuses a new ID for capacity:
+    /// it displaces per `pick_eviction` instead.
+    fn reserve_id(&self, id: &[u8; 32], source: IpAddr) -> bool {
         let mut vec = self.seen_ids.lock();
-        vec.retain(|(_, ts)| ts.elapsed() < ENTRY_TTL);
-        if vec.iter().any(|(eid, _)| eid == id) {
-            return Ok(true); // duplicate
+        vec.retain(|e| e.at.elapsed() < ENTRY_TTL);
+        if vec.iter().any(|e| &e.id == id) {
+            return true; // duplicate
         }
-        if vec.len() >= DEDUP_CAP {
-            return Err(()); // at capacity after eviction — fail closed
+        let candidates: Vec<(usize, IpAddr, tokio::time::Instant)> = vec
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, e.source, e.at))
+            .collect();
+        if let Some(pos) = pick_eviction(&candidates, source, vec.len() >= DEDUP_CAP) {
+            vec.swap_remove(pos);
         }
-        // Optimistically reserve the slot.
-        vec.push((*id, tokio::time::Instant::now()));
-        Ok(false)
+        vec.push(SeenId {
+            id: *id,
+            at: tokio::time::Instant::now(),
+            source,
+        });
+        false
     }
 
     /// Remove a previously reserved ID (called when delivery fails).
     fn unreserve_id(&self, id: &[u8; 32]) {
         let mut vec = self.seen_ids.lock();
-        if let Some(pos) = vec.iter().position(|(eid, _)| eid == id) {
+        if let Some(pos) = vec.iter().position(|e| &e.id == id) {
             vec.swap_remove(pos);
         }
     }
@@ -157,7 +237,12 @@ impl Relay {
     /// Atomically check for exactly one subscriber and deliver.
     /// Returns `Ok(true)` if delivered, `Ok(false)` if `try_send` failed,
     /// `Err(reason)` if wrong subscriber count or budget exceeded.
-    fn deliver_single(&self, p_value: &[u8; 32], event: &Value) -> Result<bool, &'static str> {
+    fn deliver_single(
+        &self,
+        p_value: &[u8; 32],
+        event: &Value,
+        source: IpAddr,
+    ) -> Result<bool, &'static str> {
         // Acquire subs lock once for the entire operation.
         let subs = self.subs.lock();
 
@@ -175,15 +260,11 @@ impl Relay {
         let mut delivered = self.delivered.lock();
 
         // Evict entries older than ENTRY_TTL before checking capacity.
-        delivered.retain(|_, (_, ts)| ts.elapsed() < ENTRY_TTL);
+        delivered.retain(|_, e| e.at.elapsed() < ENTRY_TTL);
 
-        let count = delivered.get(p_value).map(|(c, _)| *c).unwrap_or(0);
+        let count = delivered.get(p_value).map(|e| e.count).unwrap_or(0);
         if count >= MAX_DELIVERED_PER_P {
             return Err("recipient session budget exhausted");
-        }
-        // Fail closed if still at capacity after eviction and key is new.
-        if delivered.len() >= DELIVERED_MAP_CAP && !delivered.contains_key(p_value) {
-            return Err("relay at capacity");
         }
 
         // Build the EVENT message.
@@ -199,12 +280,28 @@ impl Relay {
 
         // Attempt delivery.
         if sub.writer_tx.try_send(OutMsg::Text(text)).is_ok() {
+            if !delivered.contains_key(p_value) {
+                // Counters of live subscriptions are never displaced, so a
+                // flood cannot reset an in-progress session's budget.
+                let live: HashSet<[u8; 32]> = subs.iter().map(|s| s.p_value).collect();
+                let candidates: Vec<([u8; 32], IpAddr, tokio::time::Instant)> = delivered
+                    .iter()
+                    .filter(|(p, _)| !live.contains(*p))
+                    .map(|(p, e)| (*p, e.source, e.at))
+                    .collect();
+                let full = delivered.len() >= DELIVERED_MAP_CAP;
+                if let Some(victim) = pick_eviction(&candidates, source, full) {
+                    delivered.remove(&victim);
+                }
+            }
             // Increment counter atomically (lock already held), refreshing the timestamp.
-            let entry = delivered
-                .entry(*p_value)
-                .or_insert((0, tokio::time::Instant::now()));
-            entry.0 += 1;
-            entry.1 = tokio::time::Instant::now();
+            let entry = delivered.entry(*p_value).or_insert(Delivered {
+                count: 0,
+                at: tokio::time::Instant::now(),
+                source,
+            });
+            entry.count += 1;
+            entry.at = tokio::time::Instant::now();
             Ok(true)
         } else {
             Ok(false)
@@ -617,7 +714,12 @@ async fn writer_task(mut sink: WsSink, mut rx: mpsc::Receiver<OutMsg>, cancel: C
     }
 }
 
-async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<TokioIo<Upgraded>>) {
+async fn handle_conn(
+    relay: Arc<Relay>,
+    conn_id: u64,
+    client: IpAddr,
+    stream: WebSocketStream<TokioIo<Upgraded>>,
+) {
     let _guard = ConnGuard {
         relay: Arc::clone(&relay),
         conn_id,
@@ -809,27 +911,16 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
                                 // Count all valid+sig-verified attempts toward the session cap.
                                 events_attempted += 1;
                                 // Tightening #7: atomic dedup reservation AFTER sig check.
-                                match relay.reserve_id(&id_bytes) {
-                                    Ok(true) => {
-                                        let _ = tx.try_send(OutMsg::Text(make_ok(
-                                            &event_id,
-                                            false,
-                                            "duplicate: already seen",
-                                        )));
-                                        continue;
-                                    }
-                                    Err(()) => {
-                                        let _ = tx.try_send(OutMsg::Text(make_ok(
-                                            &event_id,
-                                            false,
-                                            "relay at capacity",
-                                        )));
-                                        continue;
-                                    }
-                                    Ok(false) => {} // reserved — proceed to delivery
+                                if relay.reserve_id(&id_bytes, client) {
+                                    let _ = tx.try_send(OutMsg::Text(make_ok(
+                                        &event_id,
+                                        false,
+                                        "duplicate: already seen",
+                                    )));
+                                    continue;
                                 }
                                 // Tightening #2: atomically check subscriber and deliver.
-                                match relay.deliver_single(&p_value, &arr[1]) {
+                                match relay.deliver_single(&p_value, &arr[1], client) {
                                     Ok(true) => {
                                         // ID stays reserved (already in dedup vec).
                                         let _ =
@@ -912,6 +1003,7 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
 
 async fn http_service(
     relay: Arc<Relay>,
+    source: IpAddr,
     mut req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let headers = req.headers();
@@ -973,7 +1065,7 @@ async fn http_service(
                 ws_config.max_message_size = Some(MAX_FRAME);
                 let stream =
                     WebSocketStream::from_raw_socket(io, Role::Server, Some(ws_config)).await;
-                handle_conn(relay_clone, conn_id, stream).await;
+                handle_conn(relay_clone, conn_id, source, stream).await;
             }
             Err(e) => {
                 eprintln!("upgrade error: {e}");
@@ -1002,7 +1094,7 @@ pub async fn run_server(listener: TcpListener, relay: Arc<Relay>) {
         eprintln!("buzz-pair-relay listening on {a}");
     }
     loop {
-        let (tcp, _peer) = match listener.accept().await {
+        let (tcp, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("accept error: {e}");
@@ -1010,9 +1102,10 @@ pub async fn run_server(listener: TcpListener, relay: Arc<Relay>) {
             }
         };
         let relay = Arc::clone(&relay);
+        let source = source_key(peer.ip());
         tokio::spawn(async move {
             let io = TokioIo::new(tcp);
-            let svc = service_fn(move |req| http_service(Arc::clone(&relay), req));
+            let svc = service_fn(move |req| http_service(Arc::clone(&relay), source, req));
             if let Err(e) = http1::Builder::new()
                 .serve_connection(io, svc)
                 .with_upgrades()
@@ -1021,5 +1114,88 @@ pub async fn run_server(listener: TcpListener, relay: Arc<Relay>) {
                 eprintln!("http error: {e}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn id(n: u64) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&n.to_le_bytes());
+        b
+    }
+
+    fn ip(n: u32) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n))
+    }
+
+    #[test]
+    fn one_source_flood_neither_refuses_nor_displaces_others() {
+        let relay = Relay::new();
+        let victim = ip(1);
+        assert!(!relay.reserve_id(&id(0), victim));
+        for n in 1..=(DEDUP_CAP as u64 * 4) {
+            assert!(!relay.reserve_id(&id(n), ip(2)));
+        }
+        let seen = relay.seen_ids.lock();
+        assert_eq!(
+            seen.iter().filter(|e| e.source == ip(2)).count(),
+            PER_SOURCE_CAP
+        );
+        drop(seen);
+        assert!(!relay.reserve_id(&id(u64::MAX), ip(3)));
+        assert!(
+            relay.reserve_id(&id(0), ip(2)),
+            "victim id must stay deduped"
+        );
+    }
+
+    #[test]
+    fn many_source_flood_stays_bounded_and_admits_newcomers() {
+        let relay = Relay::new();
+        let mut n = 0u64;
+        for src in 0..(DEDUP_CAP as u32 * 2) {
+            for _ in 0..3 {
+                n += 1;
+                assert!(!relay.reserve_id(&id(n), ip(100 + src)));
+            }
+        }
+        assert!(relay.seen_ids.lock().len() <= DEDUP_CAP);
+        assert!(!relay.reserve_id(&id(u64::MAX), ip(1)));
+    }
+
+    #[test]
+    fn delivered_map_flood_never_reports_capacity() {
+        let relay = Relay::new();
+        let event = serde_json::json!({});
+        for n in 0..(DELIVERED_MAP_CAP as u64 + 512) {
+            let (tx, mut rx) = mpsc::channel(1);
+            let p = id(n);
+            relay.subs.lock().push(Sub {
+                conn_id: n,
+                sub_id: "s".into(),
+                p_value: p,
+                writer_tx: tx,
+            });
+            let src = ip((n % 64) as u32);
+            assert_eq!(relay.deliver_single(&p, &event, src), Ok(true));
+            assert!(rx.try_recv().is_ok());
+            relay.remove_sub(n);
+        }
+        let delivered = relay.delivered.lock();
+        assert!(delivered.len() <= DELIVERED_MAP_CAP);
+        assert!(delivered.values().all(|e| e.count == 1));
+    }
+
+    #[test]
+    fn ipv6_sources_share_a_slash_64_budget() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().expect("valid address");
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().expect("valid address");
+        assert_eq!(source_key(a), source_key(b));
+        let mapped: IpAddr = "::ffff:10.0.0.7".parse().expect("valid address");
+        assert_eq!(source_key(mapped), ip(7));
     }
 }
