@@ -61,3 +61,31 @@ export function agentAccessWarningText(
       : "your computer, including files, accounts, and connected tools";
   return `${audience} can use this agent to access ${target}.`;
 }
+
+/**
+ * Plain-language audience for a respond-to wire string, matching the
+ * respond-to field's dropdown labels. Unrecognized modes are returned verbatim
+ * so import previews never hide what a file asks for.
+ */
+export function respondToAudienceLabel(mode: string): string {
+  switch (mode) {
+    case "owner-only":
+      return "Only me";
+    case "anyone":
+      return "Anyone";
+    case "allowlist":
+      return "Selected people";
+    default:
+      return mode;
+  }
+}
+
+/**
+ * Warning for a snapshot file's declared respond-to mode. Imported agents
+ * always run locally, so the copy names this computer.
+ */
+export function importedAgentAccessWarning(mode: string): string | null {
+  return mode === "anyone" || mode === "allowlist"
+    ? agentAccessWarningText(mode, "local")
+    : null;
+}

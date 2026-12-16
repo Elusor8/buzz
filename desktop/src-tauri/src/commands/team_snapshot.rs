@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
-    commands::{export_util::save_bytes_with_dialog, personas::resolve_snapshot_import_behavior},
+    commands::{
+        export_util::save_bytes_with_dialog,
+        personas::{resolve_snapshot_import_behavior, source_respond_to_label},
+    },
     managed_agents::team_snapshot::{
         build_team_snapshot, decode_team_snapshot_json, decode_team_snapshot_png,
         encode_team_snapshot_json, encode_team_snapshot_png, TeamSnapshot,
@@ -182,12 +185,18 @@ pub(crate) fn build_import_team(
 }
 
 fn member_preview(member: &AgentSnapshot) -> TeamSnapshotMemberPreview {
+    let source_respond_to = source_respond_to_label(member);
+    let has_source_access_grant = source_respond_to
+        != crate::managed_agents::RespondTo::OwnerOnly.as_str()
+        || !member.definition.respond_to_allowlist.is_empty();
     TeamSnapshotMemberPreview {
         display_name: member.profile.display_name.clone(),
         system_prompt: member.definition.system_prompt.clone(),
         avatar_url: effective_avatar(member),
         has_source_allowlist: !member.definition.respond_to_allowlist.is_empty(),
         source_allowlist_count: member.definition.respond_to_allowlist.len(),
+        source_respond_to,
+        has_source_access_grant,
     }
 }
 
@@ -200,6 +209,11 @@ pub struct TeamSnapshotMemberPreview {
     pub avatar_url: Option<String>,
     pub has_source_allowlist: bool,
     pub source_allowlist_count: usize,
+    /// Respond-to mode declared by the file (`owner-only` when absent).
+    /// Applied only when the user explicitly chooses Keep.
+    pub source_respond_to: String,
+    /// True when this member's file grants access beyond the owner.
+    pub has_source_access_grant: bool,
 }
 
 /// Materialized team snapshot preview. No write happens before confirmation.
@@ -211,6 +225,9 @@ pub struct TeamSnapshotImportPreview {
     pub instructions: Option<String>,
     pub members: Vec<TeamSnapshotMemberPreview>,
     pub has_source_allowlist: bool,
+    /// True when any member's file grants access beyond the owner. The UI
+    /// must then show each member's source mode and offer Keep / Clear.
+    pub has_source_access_grant: bool,
 }
 
 /// Confirmation input for a team snapshot import.
@@ -218,7 +235,8 @@ pub struct TeamSnapshotImportPreview {
 #[serde(rename_all = "camelCase")]
 pub struct TeamSnapshotImportConfirm {
     pub file_bytes: Vec<u8>,
-    /// Applied uniformly to every member in v1.
+    /// Applied uniformly to every member in v1. When false (the safe
+    /// default), every member is owner-only with an empty allowlist.
     pub keep_allowlist: bool,
 }
 
@@ -467,6 +485,7 @@ pub async fn preview_team_snapshot_import(
             description: snapshot.team.description,
             instructions: snapshot.team.instructions,
             has_source_allowlist: members.iter().any(|member| member.has_source_allowlist),
+            has_source_access_grant: members.iter().any(|member| member.has_source_access_grant),
             members,
         })
     })

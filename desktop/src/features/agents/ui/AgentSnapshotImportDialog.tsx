@@ -15,6 +15,10 @@ import {
 } from "@/shared/ui/dialog";
 import { Separator } from "@/shared/ui/separator";
 
+import {
+  importedAgentAccessWarning,
+  respondToAudienceLabel,
+} from "../lib/agentAccessWarning";
 import { AgentDefinitionMetadata } from "./AgentDefinitionMetadata";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -47,7 +51,7 @@ export function AgentSnapshotImportDialog({
   onConfirm,
   onOpenChange,
 }: AgentSnapshotImportDialogProps) {
-  // Default: clear the source allowlist (safe default per spec).
+  // Default: owner-only; the file's access settings apply only on Keep.
   const [keepAllowlist, setKeepAllowlist] = React.useState(false);
 
   // Reset choice whenever the dialog opens with new data.
@@ -154,6 +158,9 @@ export function PreviewBody({
   keepAllowlist: boolean;
   onKeepAllowlistChange: (v: boolean) => void;
 }) {
+  const sourceAccessWarning = importedAgentAccessWarning(
+    preview.sourceRespondTo,
+  );
   return (
     <div className="space-y-4 py-1">
       {/* Agent identity */}
@@ -230,30 +237,44 @@ export function PreviewBody({
         </p>
       )}
 
-      {/* Allowlist section */}
-      {preview.hasSourceAllowlist ? (
+      {/* Access section — who the file says may instruct the agent. */}
+      {preview.hasSourceAccessGrant ? (
         <div
           className="space-y-2 rounded-md border border-border p-3"
           data-testid="agent-snapshot-import-allowlist-section"
         >
-          <p className="text-sm font-medium">
-            Respond-to allowlist ({preview.sourceAllowlistCount} entr
-            {preview.sourceAllowlistCount === 1 ? "y" : "ies"})
-          </p>
-          <p className="text-xs text-muted-foreground">
-            This snapshot includes source-environment pubkeys. Review every key
-            before choosing Keep; Clear is safer when you do not recognize them.
-          </p>
-          <ul
-            className="max-h-28 space-y-1 overflow-y-auto rounded bg-muted/60 p-2 font-mono text-xs"
-            data-testid="agent-snapshot-import-allowlist-values"
+          <p className="text-sm font-medium">Who can send instructions</p>
+          <p
+            className="text-sm"
+            data-testid="agent-snapshot-import-source-respond-to"
           >
-            {preview.sourceAllowlist.map((pubkey) => (
-              <li className="break-all" key={pubkey}>
-                {pubkey}
-              </li>
-            ))}
-          </ul>
+            This file asks for:{" "}
+            <strong>{respondToAudienceLabel(preview.sourceRespondTo)}</strong>
+          </p>
+          {sourceAccessWarning ? (
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              {sourceAccessWarning}
+            </p>
+          ) : null}
+          {preview.hasSourceAllowlist ? (
+            <>
+              <p className="text-xs text-muted-foreground">
+                Source-environment pubkeys ({preview.sourceAllowlistCount} entr
+                {preview.sourceAllowlistCount === 1 ? "y" : "ies"}). Review
+                every key before choosing Keep.
+              </p>
+              <ul
+                className="max-h-28 space-y-1 overflow-y-auto rounded bg-muted/60 p-2 font-mono text-xs"
+                data-testid="agent-snapshot-import-allowlist-values"
+              >
+                {preview.sourceAllowlist.map((pubkey) => (
+                  <li className="break-all" key={pubkey}>
+                    {pubkey}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : null}
           <div className="flex flex-col gap-1.5">
             <label className="flex cursor-pointer items-center gap-2">
               <input
@@ -264,7 +285,8 @@ export function PreviewBody({
                 type="radio"
               />
               <span className="text-sm">
-                <strong>Clear</strong> — start with an empty allowlist (safer)
+                <strong>Only me</strong> — only you and your agents can send
+                instructions (safer)
               </span>
             </label>
             <label className="flex cursor-pointer items-center gap-2">
@@ -276,7 +298,8 @@ export function PreviewBody({
                 type="radio"
               />
               <span className="text-sm">
-                <strong>Keep</strong> — copy source allowlist to the new agent
+                <strong>Keep</strong> — use the file&apos;s setting (
+                {respondToAudienceLabel(preview.sourceRespondTo)})
               </span>
             </label>
           </div>

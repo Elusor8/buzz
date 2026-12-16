@@ -15,6 +15,10 @@ import {
 } from "@/shared/ui/dialog";
 import { Separator } from "@/shared/ui/separator";
 import {
+  importedAgentAccessWarning,
+  respondToAudienceLabel,
+} from "../lib/agentAccessWarning";
+import {
   deriveImportPhase,
   getProfileSyncFailures,
 } from "./teamSnapshotImport.lib";
@@ -147,6 +151,13 @@ function PreviewBody({
   keepAllowlist: boolean;
   onKeepAllowlistChange: (v: boolean) => void;
 }) {
+  const sourceAccessWarning = preview.members.some(
+    (member) => member.sourceRespondTo === "anyone",
+  )
+    ? importedAgentAccessWarning("anyone")
+    : preview.members.some((member) => member.sourceRespondTo === "allowlist")
+      ? importedAgentAccessWarning("allowlist")
+      : null;
   return (
     <div className="space-y-4 py-1">
       {/* Team identity */}
@@ -189,17 +200,42 @@ function PreviewBody({
         </div>
       ) : null}
 
-      {/* Allowlist section */}
-      {preview.hasSourceAllowlist ? (
+      {/* Access section — who each member's file says may instruct it. */}
+      {preview.hasSourceAccessGrant ? (
         <div
           className="space-y-2 rounded-md border border-border p-3"
           data-testid="team-snapshot-import-allowlist-section"
         >
-          <p className="text-sm font-medium">Respond-to allowlist</p>
+          <p className="text-sm font-medium">Who can send instructions</p>
           <p className="text-xs text-muted-foreground">
-            This snapshot includes source-environment pubkey allowlists for one
-            or more members. Those identities are not meaningful on your relay.
+            This file lets people other than you instruct one or more members:
           </p>
+          <ul
+            className="max-h-28 space-y-0.5 overflow-y-auto text-sm"
+            data-testid="team-snapshot-import-source-respond-to"
+          >
+            {preview.members
+              .filter((member) => member.hasSourceAccessGrant)
+              .map((member, idx) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: member names may duplicate
+                <li key={idx}>
+                  {member.displayName}:{" "}
+                  <strong>
+                    {respondToAudienceLabel(member.sourceRespondTo)}
+                  </strong>
+                  {member.hasSourceAllowlist
+                    ? ` (${member.sourceAllowlistCount} source pubkey${
+                        member.sourceAllowlistCount === 1 ? "" : "s"
+                      })`
+                    : ""}
+                </li>
+              ))}
+          </ul>
+          {sourceAccessWarning ? (
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              {sourceAccessWarning}
+            </p>
+          ) : null}
           <div className="flex flex-col gap-1.5">
             <label className="flex cursor-pointer items-center gap-2">
               <input
@@ -210,7 +246,8 @@ function PreviewBody({
                 type="radio"
               />
               <span className="text-sm">
-                <strong>Clear</strong> — start with empty allowlists (safer)
+                <strong>Only me</strong> — only you and your agents can instruct
+                every member (safer)
               </span>
             </label>
             <label className="flex cursor-pointer items-center gap-2">
@@ -222,7 +259,8 @@ function PreviewBody({
                 type="radio"
               />
               <span className="text-sm">
-                <strong>Keep</strong> — copy source allowlists to new members
+                <strong>Keep</strong> — use each member&apos;s setting from the
+                file
               </span>
             </label>
           </div>
