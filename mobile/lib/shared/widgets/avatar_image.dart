@@ -1,6 +1,8 @@
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
@@ -94,10 +96,21 @@ class _AvatarImageContentState extends State<AvatarImageContent> {
         placeholderBuilder: (_) => centeredFallback,
         errorBuilder: (_, _, _) => centeredFallback,
       ),
-      _RasterDataAvatarSource(:final bytes) => Image.memory(
-        bytes,
-        fit: widget.fit,
-        errorBuilder: (_, _, _) => centeredFallback,
+      _RasterDataAvatarSource(:final bytes) => LayoutBuilder(
+        builder: (context, constraints) {
+          final logicalEdge = constraints.biggest.shortestSide;
+          final physicalEdge = logicalEdge.isFinite && logicalEdge > 0
+              ? (logicalEdge * MediaQuery.devicePixelRatioOf(context)).ceil()
+              : _maxInlineAvatarDecodeEdge;
+          return Image(
+            image: _BoundedInlineAvatarImage(
+              bytes,
+              decodeEdge: math.min(physicalEdge, _maxInlineAvatarDecodeEdge),
+            ),
+            fit: widget.fit,
+            errorBuilder: (_, _, _) => centeredFallback,
+          );
+        },
       ),
       _NetworkAvatarSource(:final url) => MediaImage(
         url: url,
@@ -168,6 +181,84 @@ class _SvgAvatarSource extends _AvatarSource {
 class _RasterDataAvatarSource extends _AvatarSource {
   final Uint8List bytes;
   const _RasterDataAvatarSource(this.bytes);
+}
+
+/// Inline avatars come from other users' kind 0 profiles. Decoders (notably
+/// PNG and multi-frame GIF) may allocate the full intrinsic bitmap before any
+/// resize, so images that declare edges beyond this are refused from their
+/// header alone.
+const _maxInlineAvatarDeclaredEdge = 2048;
+
+/// Upper bound on the decoded avatar bitmap edge, in physical pixels.
+const _maxInlineAvatarDecodeEdge = 512;
+
+class _BoundedInlineAvatarImage extends MemoryImage {
+  final int decodeEdge;
+
+  const _BoundedInlineAvatarImage(super.bytes, {required this.decodeEdge});
+
+  @override
+  Future<MemoryImage> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture<MemoryImage>(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+    MemoryImage key,
+    ImageDecoderCallback decode,
+  ) => MultiFrameImageStreamCompleter(codec: _loadCodec(this), scale: 1);
+
+  static Future<ui.Codec> _loadCodec(_BoundedInlineAvatarImage key) async {
+    final buffer = await ui.ImmutableBuffer.fromUint8List(key.bytes);
+    try {
+      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final width = descriptor.width;
+      final height = descriptor.height;
+      final longest = math.max(width, height);
+      if (width <= 0 || height <= 0 || longest > _maxInlineAvatarDeclaredEdge) {
+        throw StateError(
+          'Inline avatar dimensions ${width}x$height exceed the '
+          '$_maxInlineAvatarDeclaredEdge px limit',
+        );
+      }
+
+      final edge = math.max(
+        1,
+        math.min(key.decodeEdge, _maxInlineAvatarDecodeEdge),
+      );
+      if (longest <= edge) return await descriptor.instantiateCodec();
+
+      // The engine ignores target sizes for multi-frame images and allocates
+      // every frame at the intrinsic size, so animated avatars must already
+      // fit within the decode cap.
+      final probe = await descriptor.instantiateCodec();
+      final animated = probe.frameCount != 1;
+      probe.dispose();
+      if (animated && longest > _maxInlineAvatarDecodeEdge) {
+        throw StateError(
+          'Animated inline avatar dimensions ${width}x$height exceed the '
+          '$_maxInlineAvatarDecodeEdge px limit',
+        );
+      }
+      if (animated) return await descriptor.instantiateCodec();
+
+      final scale = edge / longest;
+      return await descriptor.instantiateCodec(
+        targetWidth: math.max(1, (width * scale).round()),
+        targetHeight: math.max(1, (height * scale).round()),
+      );
+    } finally {
+      buffer.dispose();
+    }
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _BoundedInlineAvatarImage &&
+      identical(other.bytes, bytes) &&
+      other.decodeEdge == decodeEdge;
+
+  @override
+  int get hashCode => Object.hash(identityHashCode(bytes), decodeEdge);
 }
 
 class _NetworkAvatarSource extends _AvatarSource {
