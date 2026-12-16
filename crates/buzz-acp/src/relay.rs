@@ -2082,6 +2082,19 @@ async fn handle_ws_message(
                     subscription_id,
                     event,
                 } => {
+                    // Downstream code trusts `event.pubkey` as the author (owner
+                    // commands, author gates, membership changes), so an event
+                    // whose id or signature does not verify must never get past
+                    // this point — the relay itself is not trusted to vouch for it.
+                    if let Err(e) = buzz_core::verify_event(&event) {
+                        warn!(
+                            subscription_id = %subscription_id,
+                            event_id = %event.id,
+                            error = %e,
+                            "dropping relay event that failed id/signature verification"
+                        );
+                        return true;
+                    }
                     if subscription_id == OBSERVER_CONTROL_SUB_ID {
                         match observer_control_tx.try_send(*event) {
                             Ok(()) => {}
