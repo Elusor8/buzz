@@ -21,12 +21,17 @@
 //!   NIP-01 event ID hash. Events with invalid signatures are rejected.
 //! - **No persistence** — events exist only in-flight between matched pub/sub.
 //! - **Bounded resources** — 128 max WS connections, 4 KiB max frame, 120s TTL.
+//! - **Per-address cap** — at most 8 concurrent WS connections per remote
+//!   address (IPv4 address or IPv6 /64), so one client cannot fill the pool.
+//! - **Idle cutoff** — a connection that neither subscribes nor publishes
+//!   within 30 s is closed.
 //! - **Session cap** — at most 6 accepted EVENTs per connection.
 //! - **Freshness** — `created_at` must be within ±120 s of relay wall-clock.
 //! - **Deduplication** — duplicate event IDs are rejected; dedup entries expire after 300 s.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,7 +63,13 @@ use tokio_util::sync::CancellationToken;
 /// Hard per-connection lifetime. `pub(crate)` for test access.
 pub(crate) const CONN_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// A connection that has not sent a REQ or EVENT by this point is closed.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 const MAX_CONNS: u32 = 128;
+/// Concurrent connections allowed from one remote address (see `addr_key`).
+/// Kept well below `MAX_CONNS` so a single client cannot occupy the pool.
+const MAX_CONNS_PER_ADDR: u32 = 8;
 const CHANNEL_CAP: usize = 4;
 const KIND_PAIR: u64 = 24134;
 /// Max WebSocket frame/message size. NIP-AB handshake payloads are small
@@ -101,9 +112,46 @@ struct Sub {
     writer_tx: mpsc::Sender<OutMsg>,
 }
 
+/// Connection slot accounting. The global total and the per-address counts
+/// are updated under one lock so concurrent handshakes cannot overshoot
+/// either limit.
+#[derive(Default)]
+struct ConnSlots {
+    total: u32,
+    per_addr: HashMap<IpAddr, u32>,
+}
+
+/// Address used for per-client connection limits. IPv4-mapped IPv6 addresses
+/// are folded to IPv4, and other IPv6 addresses are grouped by /64 because a
+/// single client typically controls a whole /64.
+fn addr_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
+/// Holds one reserved connection slot; releases it on drop.
+struct SlotGuard {
+    relay: Arc<Relay>,
+    key: IpAddr,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.relay.release_slot(self.key);
+    }
+}
+
 pub struct Relay {
     subs: Mutex<Vec<Sub>>,
-    conn_count: AtomicU32,
+    slots: Mutex<ConnSlots>,
     next_conn_id: AtomicU64,
     /// Global dedup vec — entries expire after ENTRY_TTL; rejects at DEDUP_CAP after eviction.
     seen_ids: Mutex<Vec<([u8; 32], tokio::time::Instant)>>,
@@ -121,7 +169,7 @@ impl Relay {
     pub fn new() -> Self {
         Self {
             subs: Mutex::new(Vec::new()),
-            conn_count: AtomicU32::new(0),
+            slots: Mutex::new(ConnSlots::default()),
             next_conn_id: AtomicU64::new(0),
             seen_ids: Mutex::new(Vec::new()),
             delivered: Mutex::new(HashMap::new()),
@@ -214,21 +262,57 @@ impl Relay {
     fn remove_sub(&self, conn_id: u64) {
         self.subs.lock().retain(|s| s.conn_id != conn_id);
     }
+
+    /// Reserve a connection slot for `peer`, enforcing both the global and
+    /// the per-address limit. Returns `None` when either limit is reached.
+    fn try_reserve_slot(self: &Arc<Self>, peer: IpAddr) -> Option<SlotGuard> {
+        let key = addr_key(peer);
+        let mut slots = self.slots.lock();
+        if slots.total >= MAX_CONNS {
+            return None;
+        }
+        let per_addr = slots.per_addr.entry(key).or_insert(0);
+        if *per_addr >= MAX_CONNS_PER_ADDR {
+            return None;
+        }
+        *per_addr += 1;
+        slots.total += 1;
+        Some(SlotGuard {
+            relay: Arc::clone(self),
+            key,
+        })
+    }
+
+    fn release_slot(&self, key: IpAddr) {
+        let mut slots = self.slots.lock();
+        slots.total = slots.total.saturating_sub(1);
+        if let Some(count) = slots.per_addr.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                slots.per_addr.remove(&key);
+            }
+        }
+    }
+
+    fn active_conns(&self) -> u32 {
+        self.slots.lock().total
+    }
 }
 
 struct ConnGuard {
     relay: Arc<Relay>,
     conn_id: u64,
+    slot: Option<SlotGuard>,
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.relay.remove_sub(self.conn_id);
-        self.relay.conn_count.fetch_sub(1, Ordering::Relaxed);
+        drop(self.slot.take());
         eprintln!(
             "conn closed conn_id={} active={}",
             self.conn_id,
-            self.relay.conn_count.load(Ordering::Relaxed)
+            self.relay.active_conns()
         );
     }
 }
@@ -617,10 +701,16 @@ async fn writer_task(mut sink: WsSink, mut rx: mpsc::Receiver<OutMsg>, cancel: C
     }
 }
 
-async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<TokioIo<Upgraded>>) {
+async fn handle_conn(
+    relay: Arc<Relay>,
+    conn_id: u64,
+    slot: SlotGuard,
+    stream: WebSocketStream<TokioIo<Upgraded>>,
+) {
     let _guard = ConnGuard {
         relay: Arc::clone(&relay),
         conn_id,
+        slot: Some(slot),
     };
     let (sink, mut source) = stream.split();
     let (tx, rx) = mpsc::channel::<OutMsg>(CHANNEL_CAP);
@@ -635,10 +725,14 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
     let mut events_attempted: u32 = 0;
     let deadline = tokio::time::sleep(CONN_TIMEOUT);
     tokio::pin!(deadline);
+    let idle_deadline = tokio::time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(idle_deadline);
+    let mut active = false;
 
     'conn: loop {
         let frame = tokio::select! {
             _ = &mut deadline => break 'conn,
+            _ = &mut idle_deadline, if !active => break 'conn,
             _ = &mut writer_handle => break 'conn,  // writer died → close
             f = source.next() => match f { Some(f) => f, None => break 'conn },
         };
@@ -766,6 +860,7 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
                             });
                         }
                         sub_id = Some(client_sub_id);
+                        active = true;
                     }
 
                     "EVENT" => {
@@ -808,6 +903,7 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
                                 }
                                 // Count all valid+sig-verified attempts toward the session cap.
                                 events_attempted += 1;
+                                active = true;
                                 // Tightening #7: atomic dedup reservation AFTER sig check.
                                 match relay.reserve_id(&id_bytes) {
                                     Ok(true) => {
@@ -912,6 +1008,7 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
 
 async fn http_service(
     relay: Arc<Relay>,
+    peer: IpAddr,
     mut req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let headers = req.headers();
@@ -947,18 +1044,17 @@ async fn http_service(
     }
 
     // Reserve slot before upgrading.
-    if relay.conn_count.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
-        relay.conn_count.fetch_sub(1, Ordering::Relaxed);
+    let Some(slot) = relay.try_reserve_slot(peer) else {
         let mut r = Response::new(Full::default());
         *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
         return Ok(r);
-    }
+    };
 
     let conn_id = relay.next_conn_id.fetch_add(1, Ordering::Relaxed);
     eprintln!(
         "conn opened conn_id={} active={}",
         conn_id,
-        relay.conn_count.load(Ordering::Relaxed)
+        relay.active_conns()
     );
 
     let accept = derive_accept_key(key.as_ref().map(|k| k.as_bytes()).unwrap_or(b""));
@@ -973,11 +1069,11 @@ async fn http_service(
                 ws_config.max_message_size = Some(MAX_FRAME);
                 let stream =
                     WebSocketStream::from_raw_socket(io, Role::Server, Some(ws_config)).await;
-                handle_conn(relay_clone, conn_id, stream).await;
+                handle_conn(relay_clone, conn_id, slot, stream).await;
             }
             Err(e) => {
                 eprintln!("upgrade error: {e}");
-                relay_clone.conn_count.fetch_sub(1, Ordering::Relaxed);
+                drop(slot);
             }
         }
     });
@@ -1002,7 +1098,7 @@ pub async fn run_server(listener: TcpListener, relay: Arc<Relay>) {
         eprintln!("buzz-pair-relay listening on {a}");
     }
     loop {
-        let (tcp, _peer) = match listener.accept().await {
+        let (tcp, peer): (_, SocketAddr) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("accept error: {e}");
@@ -1012,7 +1108,8 @@ pub async fn run_server(listener: TcpListener, relay: Arc<Relay>) {
         let relay = Arc::clone(&relay);
         tokio::spawn(async move {
             let io = TokioIo::new(tcp);
-            let svc = service_fn(move |req| http_service(Arc::clone(&relay), req));
+            let peer_ip = peer.ip();
+            let svc = service_fn(move |req| http_service(Arc::clone(&relay), peer_ip, req));
             if let Err(e) = http1::Builder::new()
                 .serve_connection(io, svc)
                 .with_upgrades()
@@ -1021,5 +1118,49 @@ pub async fn run_server(listener: TcpListener, relay: Arc<Relay>) {
                 eprintln!("http error: {e}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn addr_key_groups_ipv6_by_slash_64_and_folds_mapped_ipv4() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1"
+            .parse()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let b: IpAddr = "2001:db8:1:2:bbbb:cccc:dddd:eeee"
+            .parse()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let c: IpAddr = "2001:db8:1:3::1"
+            .parse()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(addr_key(a), addr_key(b));
+        assert_ne!(addr_key(a), addr_key(c));
+
+        let mapped: IpAddr = "::ffff:192.0.2.7"
+            .parse()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(addr_key(mapped), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)));
+    }
+
+    #[test]
+    fn slots_enforce_per_address_cap_across_ipv6_prefix() {
+        let relay = Arc::new(Relay::new());
+        let mut held = Vec::new();
+        for i in 0..(MAX_CONNS_PER_ADDR as u16 + 4) {
+            let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, i, i, i, i));
+            if let Some(g) = relay.try_reserve_slot(ip) {
+                held.push(g);
+            }
+        }
+        assert_eq!(held.len() as u32, MAX_CONNS_PER_ADDR);
+        let other = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 1));
+        assert!(relay.try_reserve_slot(other).is_some());
+        drop(held);
+        assert_eq!(relay.active_conns(), 0);
+        assert!(relay.slots.lock().per_addr.is_empty());
     }
 }
