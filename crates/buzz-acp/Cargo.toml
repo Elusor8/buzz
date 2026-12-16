@@ -79,3 +79,9 @@ nix = { version = "0.31", default-features = false, features = ["signal"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 httparse = "1"
+buzz-core = { workspace = true }
+futures-util = { workspace = true }
+nostr = { workspace = true }
+serde_json = { workspace = true }
+tokio-tungstenite = { workspace = true }
+uuid = { workspace = true }
