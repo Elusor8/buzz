@@ -1901,4 +1901,263 @@ steps:
             "channel owner's call_webhook workflow fires"
         );
     }
+
+    // -- Delay steps must not exhaust execution capacity across communities --
+
+    fn delay_chain_yaml(name: &str, durations: &[&str]) -> String {
+        let mut yaml = format!("name: {name}\ntrigger:\n  on: message_posted\nsteps:\n");
+        for (i, duration) in durations.iter().enumerate() {
+            yaml.push_str(&format!(
+                "  - id: d{i}\n    action: delay\n    duration: {duration}\n"
+            ));
+        }
+        yaml
+    }
+
+    fn quick_workflow_yaml(name: &str) -> String {
+        format!("name: {name}\ntrigger:\n  on: message_posted\nsteps:\n  - id: done\n    action: delay\n    duration: 0s\n")
+    }
+
+    async fn insert_workflow(
+        db: &buzz_db::Db,
+        community: CommunityId,
+        channel_id: Uuid,
+        owner: &[u8],
+        name: &str,
+        yaml: &str,
+    ) -> Result<Uuid, String> {
+        // Same parser ingest uses before persisting a member-authored definition.
+        let (_def, json) = WorkflowEngine::parse_yaml(yaml)
+            .map_err(|e| format!("definition rejected before it could run: {e}"))?;
+        db.create_workflow(community, Some(channel_id), owner, name, &json, &[0u8; 32])
+            .await
+            .map_err(|e| format!("create workflow: {e}"))
+    }
+
+    /// `true` when every attacker run is inside its delay chain. `false` when
+    /// every run has already finished, so the chain is not holding a slot.
+    async fn attacker_runs_are_holding(
+        db: &buzz_db::Db,
+        community: CommunityId,
+        workflow_ids: &[Uuid],
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
+        let start = std::time::Instant::now();
+        loop {
+            let mut running = 0usize;
+            let mut finished = 0usize;
+            let mut pending = 0usize;
+            for id in workflow_ids {
+                let runs = db
+                    .list_workflow_runs(community, *id, 1)
+                    .await
+                    .map_err(|e| format!("list runs: {e}"))?;
+                match runs.first().map(|run| &run.status) {
+                    Some(RunStatus::Running) => running += 1,
+                    Some(RunStatus::Failed | RunStatus::Cancelled | RunStatus::Completed) => {
+                        finished += 1;
+                    }
+                    _ => pending += 1,
+                }
+            }
+            if running == workflow_ids.len() {
+                return Ok(true);
+            }
+            if finished == workflow_ids.len() {
+                return Ok(false);
+            }
+            if start.elapsed() > timeout {
+                return Err(format!(
+                    "attacker runs did not settle (running={running}, finished={finished}, pending={pending})"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn victim_message_run_outcome(
+        db: &buzz_db::Db,
+        engine: &Arc<WorkflowEngine>,
+        community: CommunityId,
+        channel_id: Uuid,
+        workflow_id: Uuid,
+        timeout: std::time::Duration,
+    ) -> Result<RunStatus, String> {
+        engine
+            .on_event(community, &message_event(channel_id))
+            .await
+            .map_err(|e| format!("victim on_event: {e}"))?;
+        let start = std::time::Instant::now();
+        loop {
+            let runs = db
+                .list_workflow_runs(community, workflow_id, 1)
+                .await
+                .map_err(|e| format!("list victim runs: {e}"))?;
+            if let Some(run) = runs.first() {
+                match run.status {
+                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled => {
+                        return Ok(run.status.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if start.elapsed() > timeout {
+                return Err(format!(
+                    "victim message-triggered run did not finish within {timeout:?}; last={runs:?}"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    }
+
+    /// One channel member fills every process-wide execution slot with
+    /// message-triggered delay chains. A workflow in another community must
+    /// still finish while those delays are in progress.
+    ///
+    /// Message and schedule runs both enter through `execute_run` (`on_event`
+    /// and the scheduler). Manual trigger, inbound webhooks, and approval
+    /// resume enter through `execute_from_step`. Both entries share the bug.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn member_delay_chains_do_not_block_other_communities() {
+        let db = setup_db().await;
+        db.migrate().await.expect("migrate");
+
+        let attacker_keys = nostr::Keys::generate();
+        let attacker = attacker_keys.public_key().to_bytes().to_vec();
+        let creator_a = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let (community_a, channel_a) = setup_channel(&db, &creator_a, &attacker).await;
+
+        let victim_owner = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let creator_b = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let (community_b, channel_b) = setup_channel(&db, &creator_b, &victim_owner).await;
+
+        // The relay constructs the engine with `WorkflowConfig::default()`
+        // (`buzz-relay` main). Fill every slot that configuration provides.
+        let config = WorkflowConfig::default();
+        let slots = config.max_concurrent;
+        let engine = Arc::new(WorkflowEngine::new(db.clone(), config));
+
+        let attack_yaml = delay_chain_yaml("hold", &["3s", "120s"]);
+        assert!(
+            attack_yaml.len() < 256 * 1024,
+            "attack definition must fit in an accepted event body"
+        );
+        let mut attacker_workflows = Vec::with_capacity(slots);
+        let mut attack_rejected = false;
+        for i in 0..slots {
+            match insert_workflow(
+                &db,
+                community_a,
+                channel_a,
+                &attacker,
+                &format!("hold-{i}"),
+                &attack_yaml,
+            )
+            .await
+            {
+                Ok(id) => attacker_workflows.push(id),
+                Err(e) if e.starts_with("definition rejected") => {
+                    attack_rejected = true;
+                    break;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        let message_victim = insert_workflow(
+            &db,
+            community_b,
+            channel_b,
+            &victim_owner,
+            "victim-message",
+            &quick_workflow_yaml("victim-message"),
+        )
+        .await
+        .expect("victim message workflow");
+        // Webhook runs are not started by a channel message. Manual trigger,
+        // the inbound webhook handler, and approval resume all execute them
+        // through `execute_from_step`.
+        let direct_yaml = "name: victim-direct\ntrigger:\n  on: webhook\nsteps:\n  - id: done\n    action: delay\n    duration: 0s\n";
+        let direct_victim = insert_workflow(
+            &db,
+            community_b,
+            channel_b,
+            &victim_owner,
+            "victim-direct",
+            direct_yaml,
+        )
+        .await
+        .expect("victim direct workflow");
+
+        if !attack_rejected {
+            engine
+                .on_event(community_a, &message_event(channel_a))
+                .await
+                .expect("attacker message");
+            let holding = attacker_runs_are_holding(
+                &db,
+                community_a,
+                &attacker_workflows,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+            if holding {
+                // The first delay is 3s. Waiting past it leaves the runs inside
+                // the following delay, still occupying the slot the chain took.
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }
+
+        let message_status = victim_message_run_outcome(
+            &db,
+            &engine,
+            community_b,
+            channel_b,
+            message_victim,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+        let direct_run = db
+            .create_workflow_run(community_b, direct_victim, None, None)
+            .await
+            .expect("create direct victim run");
+        let direct_result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor::execute_from_step(
+                &engine,
+                community_b,
+                direct_run,
+                &WorkflowEngine::parse_yaml(direct_yaml)
+                    .expect("parse victim")
+                    .0,
+                &executor::TriggerContext {
+                    channel_id: channel_b.to_string(),
+                    ..executor::TriggerContext::default()
+                },
+                0,
+                None,
+            ),
+        )
+        .await;
+
+        let mut blocked = Vec::new();
+        if message_status != RunStatus::Completed {
+            blocked.push(format!(
+                "message-triggered run in another community finished as {message_status:?}"
+            ));
+        }
+        if !matches!(direct_result, Ok(Ok(_))) {
+            blocked.push(format!(
+                "execute_from_step (manual trigger, webhook, approval resume) did not finish: {direct_result:?}"
+            ));
+        }
+        assert!(
+            blocked.is_empty(),
+            "another community's workflows must run while a member's delay chain still holds execution slots: {blocked:?}"
+        );
+    }
 }
