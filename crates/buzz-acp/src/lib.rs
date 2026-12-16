@@ -4932,6 +4932,39 @@ mod author_gate_tests {
         );
     }
 
+    /// A shared channel is not a DM. `anyone` authorizes every author there;
+    /// `owner-only` does not. Catalog copies must not reach this `anyone`
+    /// branch unless the member who runs the agent chose it.
+    #[tokio::test]
+    async fn test_non_dm_anyone_authorizes_stranger_owner_only_does_not() {
+        let cache = cache_with_sibling();
+        let rest = dummy_rest_client();
+        assert!(
+            author_allowed(
+                &RespondTo::Anyone,
+                &HashSet::new(),
+                STRANGER,
+                false,
+                &cache,
+                &rest
+            )
+            .await,
+            "respond_to=anyone in a non-DM channel must authorize a non-owner author"
+        );
+        assert!(
+            !author_allowed(
+                &RespondTo::OwnerOnly,
+                &HashSet::new(),
+                STRANGER,
+                false,
+                &cache,
+                &rest
+            )
+            .await,
+            "owner-only in that same non-DM channel must drop the non-owner author"
+        );
+    }
+
     #[tokio::test]
     async fn test_dm_admits_owner_and_sibling_in_every_responding_mode() {
         let cache = cache_with_sibling();

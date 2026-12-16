@@ -146,6 +146,25 @@ mod tests {
         );
     }
 
+    /// OSS and custom builds do not set the owner-only compile flag. A record
+    /// whose respond-to is `anyone` is then the mode the harness process gets.
+    #[test]
+    fn default_build_spawn_env_keeps_stored_anyone_mode() {
+        let record = record(BackendKind::Local);
+        let (set, remove) =
+            build_respond_to_env_with_policy(&record, Some("owner"), false).unwrap();
+        let set: std::collections::HashMap<_, _> = set.into_iter().collect();
+        assert_eq!(
+            set.get("BUZZ_ACP_RESPOND_TO").map(String::as_str),
+            Some("anyone"),
+            "a build without the owner-only flag must launch a stored anyone mode as anyone",
+        );
+        assert!(
+            remove.contains(&"BUZZ_ACP_ALLOWED_RESPOND_TO"),
+            "a default build must not pin the owner-only guard over a stored anyone mode",
+        );
+    }
+
     #[test]
     fn owner_only_access_enforcement_clamps_local_and_provider() {
         for (label, backend) in [
