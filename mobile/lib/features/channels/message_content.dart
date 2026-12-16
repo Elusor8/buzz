@@ -8,6 +8,7 @@ import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:gpt_markdown/gpt_markdown.dart';
 import 'package:gpt_markdown/custom_widgets/markdown_config.dart';
+import 'package:http/http.dart' as http;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
@@ -42,8 +43,11 @@ typedef OpenDownloadedFile =
 final openDownloadedFileProvider = Provider<OpenDownloadedFile>((ref) {
   final client = ref.watch(mediaHttpClientProvider);
   return (url, headers, filename) async {
-    final response = await client.get(Uri.parse(url), headers: headers);
+    final response = await client.send(
+      http.Request('GET', Uri.parse(url))..headers.addAll(headers),
+    );
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      unawaited(discardMediaBody(response));
       throw HttpException(
         'Attachment download failed (${response.statusCode})',
         uri: Uri.parse(url),
@@ -56,13 +60,49 @@ final openDownloadedFileProvider = Provider<OpenDownloadedFile>((ref) {
       '${directory.path}${Platform.pathSeparator}'
       '${DateTime.now().microsecondsSinceEpoch}-$safeName',
     );
-    await file.writeAsBytes(response.bodyBytes, flush: true);
+    await _writeBoundedAttachment(response, file);
     final result = await OpenFilex.open(file.path);
     if (result.type != ResultType.done) {
       throw FileSystemException(result.message, file.path);
     }
   };
 });
+
+/// Largest attachment written to disk before opening. Matches the relay's
+/// default video upload limit, the largest media class it accepts.
+const _maxAttachmentBytes = 500 * 1024 * 1024;
+
+/// Streams [response] to [file] without holding the body in memory, and
+/// deletes the partial file if the body exceeds [_maxAttachmentBytes].
+Future<void> _writeBoundedAttachment(
+  http.StreamedResponse response,
+  File file,
+) async {
+  final declared = response.contentLength;
+  if (declared != null && declared > _maxAttachmentBytes) {
+    unawaited(discardMediaBody(response));
+    throw const MediaTooLargeException(_maxAttachmentBytes);
+  }
+  final sink = file.openWrite();
+  var written = 0;
+  try {
+    await for (final chunk in response.stream) {
+      written += chunk.length;
+      if (written > _maxAttachmentBytes) {
+        throw const MediaTooLargeException(_maxAttachmentBytes);
+      }
+      sink.add(chunk);
+    }
+    await sink.flush();
+    await sink.close();
+  } catch (_) {
+    try {
+      await sink.close();
+    } catch (_) {}
+    if (await file.exists()) await file.delete();
+    rethrow;
+  }
+}
 
 String _safeDownloadedFilename(String filename) {
   final safe = filename

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -16,6 +17,66 @@ final mediaHttpClientProvider = Provider<http.Client>((ref) {
   ref.onDispose(client.close);
   return client;
 });
+
+/// Largest image body the app will buffer for decoding. Image URLs come from
+/// message content any member can write, so the body must be capped before it
+/// is held in memory; a chunked or compressed response can otherwise expand
+/// until the process runs out of heap.
+const maxImageBytes = 20 * 1024 * 1024;
+
+/// Thrown when a media response is larger than the caller's byte budget.
+class MediaTooLargeException implements Exception {
+  final int maxBytes;
+
+  const MediaTooLargeException(this.maxBytes);
+
+  @override
+  String toString() =>
+      'MediaTooLargeException: response exceeds $maxBytes bytes';
+}
+
+/// Reads [response]'s body into memory, stopping and cancelling the transfer
+/// as soon as it exceeds [maxBytes]. Counts bytes after transfer decoding, so
+/// a small gzip body cannot expand past the budget.
+Future<Uint8List> readMediaBody(
+  http.StreamedResponse response, {
+  required int maxBytes,
+}) {
+  final declared = response.contentLength;
+  if (declared != null && declared > maxBytes) {
+    unawaited(discardMediaBody(response));
+    return Future.error(MediaTooLargeException(maxBytes));
+  }
+  final builder = BytesBuilder(copy: false);
+  final done = Completer<Uint8List>();
+  late final StreamSubscription<List<int>> subscription;
+  subscription = response.stream.listen(
+    (chunk) {
+      if (done.isCompleted) return;
+      if (builder.length + chunk.length > maxBytes) {
+        done.completeError(MediaTooLargeException(maxBytes));
+        unawaited(subscription.cancel());
+        return;
+      }
+      builder.add(chunk);
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      if (!done.isCompleted) done.completeError(error, stackTrace);
+    },
+    onDone: () {
+      if (!done.isCompleted) done.complete(builder.takeBytes());
+    },
+    cancelOnError: true,
+  );
+  return done.future;
+}
+
+/// Releases [response]'s connection without reading its body.
+Future<void> discardMediaBody(http.StreamedResponse response) async {
+  try {
+    await response.stream.listen(null).cancel();
+  } catch (_) {}
+}
 
 /// An [ImageProvider] for relay-hosted (and arbitrary remote) media that fixes
 /// the fetch-stampede failure modes of `Image.network` + per-build auth
@@ -90,21 +151,30 @@ class MediaImageProvider extends ImageProvider<MediaImageProvider> {
       }
 
       final uri = Uri.parse(url);
-      final http.Response response;
+      final http.StreamedResponse response;
       try {
-        response = await client.get(uri, headers: auth.headersFor(url));
+        response = await client.send(
+          http.Request('GET', uri)..headers.addAll(auth.headersFor(url)),
+        );
       } catch (_) {
         _cooldownUntil[url] = debugNow().add(_defaultCooldown);
         rethrow;
       }
       if (response.statusCode != 200) {
+        unawaited(discardMediaBody(response));
         _cooldownUntil[url] = debugNow().add(_cooldownFor(response));
         throw NetworkImageLoadException(
           statusCode: response.statusCode,
           uri: uri,
         );
       }
-      final bytes = response.bodyBytes;
+      final Uint8List bytes;
+      try {
+        bytes = await readMediaBody(response, maxBytes: maxImageBytes);
+      } catch (_) {
+        _cooldownUntil[url] = debugNow().add(_defaultCooldown);
+        rethrow;
+      }
       if (bytes.isEmpty) {
         _cooldownUntil[url] = debugNow().add(_defaultCooldown);
         throw NetworkImageLoadException(statusCode: 200, uri: uri);
@@ -121,7 +191,7 @@ class MediaImageProvider extends ImageProvider<MediaImageProvider> {
     }
   }
 
-  Duration _cooldownFor(http.Response response) {
+  Duration _cooldownFor(http.BaseResponse response) {
     final retryAfter = int.tryParse(response.headers['retry-after'] ?? '');
     if (retryAfter != null && retryAfter > 0) {
       final requested = Duration(seconds: retryAfter);

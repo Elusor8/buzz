@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:http/http.dart' as http;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -285,18 +286,21 @@ class _DownloadedImage {
 Future<_DownloadedImage> _downloadImage(WidgetRef ref, String imageUrl) async {
   final response = await ref
       .read(mediaHttpClientProvider)
-      .get(
-        Uri.parse(imageUrl),
-        headers: ref.read(mediaGetAuthServiceProvider).headersFor(imageUrl),
+      .send(
+        http.Request('GET', Uri.parse(imageUrl))
+          ..headers.addAll(
+            ref.read(mediaGetAuthServiceProvider).headersFor(imageUrl),
+          ),
       );
   if (response.statusCode < 200 || response.statusCode >= 300) {
+    unawaited(discardMediaBody(response));
     throw HttpException(
       'Image download failed (${response.statusCode})',
       uri: Uri.parse(imageUrl),
     );
   }
   return _DownloadedImage(
-    bytes: response.bodyBytes,
+    bytes: await readMediaBody(response, maxBytes: maxImageBytes),
     filename: downloadedImageFilename(
       imageUrl,
       response.headers['content-type'],
