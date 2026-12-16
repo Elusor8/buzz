@@ -26,6 +26,8 @@ mod context_tests;
 // itself `#[cfg(unix)]`, so a Windows build has nothing to assert against.
 // `context_tests` is pure string logic and stays portable.
 #[cfg(all(test, unix))]
+mod context_injection_tests;
+#[cfg(all(test, unix))]
 mod env_fence_tests;
 #[cfg(all(test, unix))]
 mod lifecycle_tests;
