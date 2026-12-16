@@ -1846,6 +1846,41 @@ async fn author_type_label(
     }
 }
 
+/// Refuse the write if the authoring pubkey is banned from, or currently timed
+/// out in, the tenant community. Fails closed on a DB error.
+async fn enforce_community_write_block(
+    tenant: &TenantContext,
+    state: &AppState,
+    auth: &IngestAuth,
+) -> Result<(), IngestError> {
+    match state
+        .db
+        .moderation_restriction_state(tenant.community(), auth.pubkey().as_bytes())
+        .await
+    {
+        Ok(r) => {
+            if r.banned {
+                return Err(IngestError::AuthFailed(
+                    "blocked: you are banned from this community".to_string(),
+                ));
+            }
+            if let Some(until) = r.muted_until {
+                if until > chrono::Utc::now() {
+                    return Err(IngestError::AuthFailed(format!(
+                        "restricted: you are timed out until {}",
+                        until.timestamp()
+                    )));
+                }
+            }
+            Ok(())
+        }
+        // Fail closed: a DB error must not let a banned/timed-out actor write.
+        Err(e) => Err(IngestError::Internal(format!(
+            "error: internal error checking restriction state: {e}"
+        ))),
+    }
+}
+
 /// Ingest a signed Nostr event through the full validation pipeline.
 ///
 /// Shared by WebSocket and HTTP transports. The caller constructs [`IngestAuth`]
@@ -2026,8 +2061,11 @@ async fn ingest_event_inner(
     }
 
     // Command kinds are routed AFTER signature verification, timestamp check,
-    // pubkey/auth match, and scope validation — never before.
+    // pubkey/auth match, scope validation, and the community ban/timeout
+    // write-block — never before. DM, workflow, and approval commands reach
+    // other members and run automations, so they get no moderation exemption.
     if buzz_core::kind::is_command_kind(kind_u32) {
+        enforce_community_write_block(tenant, state, &auth).await?;
         return super::command_executor::handle_command(tenant, state, event, auth).await;
     }
 
@@ -2092,8 +2130,10 @@ async fn ingest_event_inner(
     // subscriber reconnect window), a banned member's open socket would keep
     // writing indefinitely. So the ban is re-checked here — this write-path gate
     // is the durable backstop the fan-out's best-effort delivery relies on.
-    // Moderation commands enforce bans inside their handler and remain exempt
-    // here only so timeouts do not disarm the tool used to lift them. Relay-admin
+    // Command kinds (DM, workflow, approval) run the same check above, before
+    // dispatch. Moderation commands enforce bans inside their handler and
+    // remain exempt here only so timeouts do not disarm the tool used to lift
+    // them. Relay-admin
     // commands (9030–9033) are exempt for the same reason — a timed-out admin
     // must still be able to administer the roster — and likewise enforce the
     // durable ban inside `relay_admin::handle_relay_admin_event`. Any kind added
@@ -2110,34 +2150,7 @@ async fn ingest_event_inner(
     // the restriction-state cache (see should-fix), which can fold in owner
     // resolution without a per-write DB round-trip.
     if !buzz_core::kind::is_moderation_command_kind(kind_u32) && !is_relay_admin_kind(kind_u32) {
-        match state
-            .db
-            .moderation_restriction_state(tenant.community(), auth.pubkey().as_bytes())
-            .await
-        {
-            Ok(r) => {
-                if r.banned {
-                    return Err(IngestError::AuthFailed(
-                        "blocked: you are banned from this community".to_string(),
-                    ));
-                }
-                if let Some(until) = r.muted_until {
-                    if until > chrono::Utc::now() {
-                        return Err(IngestError::AuthFailed(format!(
-                            "restricted: you are timed out until {}",
-                            until.timestamp()
-                        )));
-                    }
-                }
-            }
-            Err(e) => {
-                // Fail closed: a DB error must not let a banned/timed-out actor
-                // write.
-                return Err(IngestError::Internal(format!(
-                    "error: internal error checking restriction state: {e}"
-                )));
-            }
-        }
+        enforce_community_write_block(tenant, state, &auth).await?;
     }
 
     let mut channel_id = if kind_u32 == KIND_REACTION {
