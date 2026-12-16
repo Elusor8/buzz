@@ -5,10 +5,12 @@ import type { TreeEntry } from "../git-client";
 function TreeRow({
   entry,
   repoId,
+  owner,
   preview,
 }: {
   entry: TreeEntry;
   repoId: string;
+  owner: string;
   preview: boolean;
 }) {
   if (entry.type === "tree") {
@@ -29,7 +31,7 @@ function TreeRow({
     <Link
       to="/repos/$repoId/blob/$"
       params={{ repoId, _splat: entry.name }}
-      search={preview ? { preview: "repositories" } : undefined}
+      search={{ owner, ...(preview ? { preview: "repositories" } : {}) }}
       className="flex items-center gap-2 border-b border-black/10 px-3 py-2 text-sm text-black last:border-b-0 hover:bg-black/5 dark:border-white/10 dark:text-white dark:hover:bg-white/5"
     >
       <File className="h-4 w-4 shrink-0 text-black/50 dark:text-white/50" />
@@ -42,11 +44,13 @@ export function RepoTreeSection({
   entries,
   isLoading,
   repoId,
+  owner,
   preview = false,
 }: {
   entries: TreeEntry[] | undefined;
   isLoading: boolean;
   repoId: string;
+  owner: string;
   preview?: boolean;
 }) {
   if (isLoading) {
@@ -77,6 +81,7 @@ export function RepoTreeSection({
             key={entry.name}
             entry={entry}
             repoId={repoId}
+            owner={owner}
             preview={preview}
           />
         ))}

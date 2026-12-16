@@ -19,13 +19,14 @@ export interface RepoContext {
 
 export function useRepoContext(
   repoId: string,
+  owner: string | undefined,
   { preview = false } = {},
 ): RepoContext {
   const {
     data: repo,
     isLoading: repoLoading,
     error: repoError,
-  } = useRepo(repoId, { preview });
+  } = useRepo(repoId, owner, { preview });
   const { data: refs, isLoading: refsLoading } = useRepoRefs(repoId, {
     preview,
   });

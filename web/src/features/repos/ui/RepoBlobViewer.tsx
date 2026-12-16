@@ -9,7 +9,7 @@
  */
 import { ArrowLeft, Check, Copy, Download, FileText, Play } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useParams, useSearch } from "@tanstack/react-router";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
@@ -221,6 +221,7 @@ function ViewerBody({
 
 export function RepoBlobPage() {
   const { repoId, _splat } = useParams({ from: "/repos/$repoId/blob/$" });
+  const { owner: ownerParam } = useSearch({ from: "/repos/$repoId/blob/$" });
   const filepath = _splat ?? "";
   const preview =
     import.meta.env.DEV &&
@@ -234,7 +235,7 @@ export function RepoBlobPage() {
     defaultRef,
     isLoading: ctxLoading,
     error: ctxError,
-  } = useRepoContext(repoId, { preview: showMockBlob });
+  } = useRepoContext(repoId, ownerParam, { preview: showMockBlob });
 
   const browseOwner = showMockBlob ? "" : owner;
 
@@ -262,7 +263,11 @@ export function RepoBlobPage() {
   if (ctxError) {
     return (
       <div className="flex-1 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white">
-        <BackLink repoId={repoId} preview={showMockBlob} />
+        <BackLink
+          repoId={repoId}
+          owner={owner || ownerParam || ""}
+          preview={showMockBlob}
+        />
         <p className="mt-4 text-sm text-destructive">
           Failed to load repository: {ctxError.message}
         </p>
@@ -272,7 +277,11 @@ export function RepoBlobPage() {
 
   return (
     <div className="flex-1 bg-[#F3F3F3] px-4 py-8 text-black dark:bg-[#171717] dark:text-white">
-      <BackLink repoId={repoId} preview={showMockBlob} />
+      <BackLink
+        repoId={repoId}
+        owner={owner || ownerParam || ""}
+        preview={showMockBlob}
+      />
 
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <FileText className="h-4 w-4 text-black/50 dark:text-white/50" />
@@ -319,6 +328,10 @@ export function RepoBlobPage() {
           <p className="text-sm text-destructive">
             Failed to load file: {(error as Error).message}
           </p>
+        ) : !owner && !showMockBlob ? (
+          <p className="text-sm text-black/60 dark:text-white/60">
+            Repository not found.
+          </p>
         ) : view ? (
           <ViewerBody
             view={view}
@@ -331,12 +344,23 @@ export function RepoBlobPage() {
   );
 }
 
-function BackLink({ repoId, preview }: { repoId: string; preview: boolean }) {
+function BackLink({
+  repoId,
+  owner,
+  preview,
+}: {
+  repoId: string;
+  owner: string;
+  preview: boolean;
+}) {
   return (
     <Link
       to="/repos/$repoId"
       params={{ repoId }}
-      search={preview ? { preview: "repositories" } : undefined}
+      search={{
+        ...(owner ? { owner } : {}),
+        ...(preview ? { preview: "repositories" } : {}),
+      }}
       className="inline-flex items-center gap-1 text-sm text-black/60 hover:text-black dark:text-white/60 dark:hover:text-white"
     >
       <ArrowLeft className="h-4 w-4" />

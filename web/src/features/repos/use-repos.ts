@@ -78,12 +78,51 @@ export function useRepos({ enabled = true }: { enabled?: boolean } = {}) {
   });
 }
 
-export function useRepo(repoId: string, { preview = false } = {}) {
+const PUBKEY_HEX = /^[0-9a-f]{64}$/;
+
+/** Search params for repo-scoped routes. `owner` is a lowercase hex pubkey. */
+export interface RepoSearch {
+  owner?: string;
+  preview?: string;
+}
+
+/** Route `validateSearch` for repo-scoped pages; drops a malformed `owner`. */
+export function validateRepoSearch(
+  search: Record<string, unknown>,
+): RepoSearch {
+  const result: RepoSearch = {};
+  const owner =
+    typeof search.owner === "string" ? search.owner.toLowerCase() : undefined;
+  if (owner && PUBKEY_HEX.test(owner)) result.owner = owner;
+  if (typeof search.preview === "string") result.preview = search.preview;
+  return result;
+}
+
+/**
+ * Resolve a repository by its NIP-34 address: author pubkey plus d-tag.
+ * Several authors may announce the same d-tag, so without an owner a repo is
+ * only resolved when exactly one author announced it; never pick by recency.
+ */
+export function selectRepo(
+  repos: Repo[],
+  repoId: string,
+  owner: string | undefined,
+): Repo | undefined {
+  const matches = repos.filter((r) => r.id === repoId);
+  if (owner) return matches.find((r) => r.owner === owner);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function useRepo(
+  repoId: string,
+  owner: string | undefined,
+  { preview = false } = {},
+) {
   return useQuery({
     queryKey: preview ? ["repos", "mock"] : ["repos"],
     queryFn: preview ? async () => mockRepos : fetchRepos,
     initialData: preview ? mockRepos : undefined,
     staleTime: 60_000,
-    select: (repos) => repos.find((r) => r.id === repoId),
+    select: (repos) => selectRepo(repos, repoId, owner),
   });
 }

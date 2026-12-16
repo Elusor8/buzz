@@ -22,7 +22,10 @@ export function RepoListItem({
         <Link
           to="/repos/$repoId"
           params={{ repoId: repo.id }}
-          search={preview ? { preview: "repositories" } : undefined}
+          search={{
+            owner: repo.owner,
+            ...(preview ? { preview: "repositories" } : {}),
+          }}
           className="text-lg font-semibold text-black underline-offset-4 hover:text-black/70 hover:underline dark:text-white dark:hover:text-white/70"
         >
           {repo.name}
