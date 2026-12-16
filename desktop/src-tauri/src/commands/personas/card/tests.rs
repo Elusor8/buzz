@@ -383,6 +383,272 @@ fn archived_sidecar_without_memory_level_defaults_to_none() {
     assert_eq!(meta.memory_level, MemoryLevel::Everything);
 }
 
+/// A shared agent's avatar is fetched and fully decoded before the card
+/// scales it down. A compressed image whose bitmap is far larger than the
+/// card must not become resident memory on that path.
+///
+/// The fixture stays under [`MAX_AVATAR_FETCH_BYTES`] so the download cap is
+/// not what stops it, and its decoded size stays within the image crate's
+/// default allocation ceiling so the library still accepts the decode.
+#[tokio::test]
+async fn fetched_oversized_avatar_is_not_decoded_at_full_size() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // A card-sized avatar still has to come back scaled. Refusing every
+    // image would not be a fix.
+    let small = image::RgbaImage::from_pixel(8, 8, image::Rgba([4, 5, 6, 255]));
+    let mut small_png = Vec::new();
+    image::DynamicImage::ImageRgba8(small)
+        .write_to(
+            &mut std::io::Cursor::new(&mut small_png),
+            image::ImageFormat::Png,
+        )
+        .expect("encode small avatar");
+    let inlined = manifest_avatar_bytes(false, &small_png, None)
+        .expect("card-sized avatar should inline")
+        .expect("unlocked mint inlines avatar bytes");
+    let small_img = image::load_from_memory(&inlined).expect("inlined png");
+    assert!(small_img.width().max(small_img.height()) <= MANIFEST_AVATAR_MAX_DIM);
+    let model = image_data_url(&small_png, 1024).expect("card-sized model input");
+    assert!(model.starts_with("data:image/png;base64,"));
+
+    // 8192×4096 RGBA expands to 128MiB and compresses far below the fetch cap.
+    // Mint keeps a 512px manifest face and passes a 1024px image to the model.
+    let width: u32 = 8192;
+    let height: u32 = 4096;
+    let decoded = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    let bomb = solid_rgba_png(width, height);
+    assert!(
+        bomb.len() <= MAX_AVATAR_FETCH_BYTES,
+        "fixture must fit the download cap, got {} bytes",
+        bomb.len()
+    );
+    assert!(
+        bomb.len().saturating_mul(8) < decoded,
+        "fixture compressed to {} bytes, decoded bitmap is {decoded}",
+        bomb.len()
+    );
+
+    let served = Arc::new(AtomicBool::new(false));
+    let url = serve_png_once(bomb.clone(), Arc::clone(&served));
+    let baseline = resident_bytes();
+    assert!(
+        baseline > 0,
+        "this test needs a resident-set reading to see the decoded bitmap"
+    );
+    let peak = Arc::new(AtomicUsize::new(baseline));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let peak = Arc::clone(&peak);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                peak.fetch_max(resident_bytes(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+
+    let growth_now = || peak.load(Ordering::Relaxed).saturating_sub(baseline);
+    let over_budget = || growth_now().saturating_mul(2) >= decoded;
+
+    let prepared = match fetch_avatar(&url, None).await {
+        Ok(bytes) => {
+            assert!(bytes.len() <= MAX_AVATAR_FETCH_BYTES);
+            assert_eq!(bytes, bomb);
+            Some(bytes)
+        }
+        Err(err) => {
+            assert!(
+                served.load(Ordering::Relaxed),
+                "avatar host was not reached, so this was not a mint refusal: {err}"
+            );
+            None
+        }
+    };
+
+    let decode_finished = if let Some(bytes) = prepared {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let manifest = manifest_avatar_bytes(false, &bytes, None);
+            let model_input = image_data_url(&bytes, 1024);
+            let _ = tx.send((manifest, model_input));
+        });
+        let started = Instant::now();
+        let mut finished = None;
+        while started.elapsed() < Duration::from_secs(120) {
+            if over_budget() {
+                finished = Some(Err(growth_now()));
+                break;
+            }
+            match rx.try_recv() {
+                Ok(value) => {
+                    finished = Some(Ok(value));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err(growth_now()));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        Some(finished.unwrap_or_else(|| Err(growth_now())))
+    } else {
+        None
+    };
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = sampler.join();
+    let growth = growth_now();
+
+    match decode_finished {
+        Some(Err(seen)) => panic!(
+            "card mint resident set grew by {seen} bytes for an avatar whose decoded bitmap is {decoded} bytes; the card scales the picture down only after that allocation"
+        ),
+        Some(Ok((manifest, model_input))) => {
+            assert!(
+                growth.saturating_mul(2) < decoded,
+                "card mint kept {growth} extra resident bytes for a {decoded}-byte decoded avatar"
+            );
+            if let Ok(Some(png)) = &manifest {
+                let img = image::load_from_memory(png).expect("manifest avatar png");
+                assert!(img.width().max(img.height()) <= MANIFEST_AVATAR_MAX_DIM);
+            }
+            if let Ok(data_url) = &model_input {
+                let encoded = data_url
+                    .strip_prefix("data:image/png;base64,")
+                    .expect("model image data url");
+                use base64::Engine as _;
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .expect("model image base64");
+                let img = image::load_from_memory(&png).expect("model avatar png");
+                assert!(img.width().max(img.height()) <= 1024);
+            }
+        }
+        None => {
+            assert!(
+                growth.saturating_mul(2) < decoded,
+                "avatar fetch grew resident set by {growth} bytes before refusing a {decoded}-byte bitmap"
+            );
+        }
+    }
+}
+
+fn solid_rgba_png(width: u32, height: u32) -> Vec<u8> {
+    use png::{BitDepth, ColorType, Compression, Encoder};
+    use std::io::Write;
+
+    let mut buf = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut buf, width, height);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        let mut writer = encoder.write_header().expect("png header");
+        {
+            let mut stream = writer.stream_writer().expect("png stream");
+            let row = vec![0u8; (width as usize).saturating_mul(4)];
+            for _ in 0..height {
+                stream.write_all(&row).expect("png row");
+            }
+            stream.finish().expect("png finish");
+        }
+        writer.finish().expect("png end");
+    }
+    buf
+}
+
+fn serve_png_once(body: Vec<u8>, served: std::sync::Arc<std::sync::atomic::AtomicBool>) -> String {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind avatar host");
+    let addr = listener.local_addr().expect("avatar host addr");
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let Ok(n) = stream.read(&mut tmp) else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") || buf.len() > 65_536 {
+                break;
+            }
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        // Mark the host reached before the write so a client that refuses
+        // the body is not mistaken for a connection failure.
+        served.store(true, Ordering::Relaxed);
+        if stream.write_all(header.as_bytes()).is_err() || stream.write_all(&body).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    });
+    format!("http://{addr}/avatar.png")
+}
+
+fn resident_bytes() -> usize {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb.parse::<usize>() {
+                        return kb.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(kb) =
+        command_stdout_usize("ps", &["-o", "rss=", "-p", &std::process::id().to_string()])
+    {
+        return kb.saturating_mul(1024);
+    }
+    #[cfg(windows)]
+    if let Some(bytes) = command_stdout_usize(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-Command",
+            "(Get-Process -Id $PID).WorkingSet64",
+        ],
+    ) {
+        return bytes;
+    }
+    0
+}
+
+fn command_stdout_usize(program: &str, args: &[&str]) -> Option<usize> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    text.trim().parse().ok()
+}
+
 #[test]
 fn minted_card_serializes_memory_level_snake_case_value() {
     // The TS layer narrows on the exact wire strings "none"/"core"/
