@@ -8,10 +8,9 @@ use uuid::Uuid;
 
 use buzz_core::kind::{
     event_kind_u32, is_parameterized_replaceable, KIND_AGENT_PROFILE, KIND_DM_VISIBILITY,
-    KIND_GIT_REPO_ANNOUNCEMENT, KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST, KIND_IA_UNARCHIVED,
-    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS,
-    KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA, KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION,
-    KIND_THREAD_SUMMARY,
+    KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST, KIND_IA_UNARCHIVED, KIND_MEMBER_ADDED_NOTIFICATION,
+    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS,
+    KIND_NIP29_GROUP_METADATA, KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY,
 };
 use buzz_core::StoredEvent;
 use buzz_db::channel::{MemberRecord, MemberRole};
@@ -31,9 +30,11 @@ pub fn is_admin_kind(kind: u32) -> bool {
 ///
 /// NOTE: kind:7 (reaction) is intentionally excluded — dedup and DB writes are
 /// handled in `ingest_event()` before storage so we can short-circuit on
-/// duplicates without storing the event at all.
+/// duplicates without storing the event at all. kind:30617 (git repo
+/// announcement) is likewise excluded: its name is reserved before storage by
+/// [`reserve_git_repo_name`] and finished by [`complete_git_repo_announcement`].
 pub fn is_side_effect_kind(kind: u32) -> bool {
-    matches!(kind, 0 | 5 | 9000..=9022 | KIND_GIT_REPO_ANNOUNCEMENT | KIND_AGENT_PROFILE | 41001..=41003 | 40099)
+    matches!(kind, 0 | 5 | 9000..=9022 | KIND_AGENT_PROFILE | 41001..=41003 | 40099)
 }
 
 async fn evict_live_channel_subscriptions(
@@ -209,8 +210,6 @@ pub async fn handle_side_effects(
         }
         9021 => handle_join_request(tenant, event, state).await,
         9022 => handle_leave_request(tenant, event, state).await,
-        // NIP-34: Git repo announcement → reserve name + seed manifest pointer.
-        KIND_GIT_REPO_ANNOUNCEMENT => handle_git_repo_announcement(tenant, event, state).await,
         KIND_AGENT_PROFILE => handle_agent_profile(tenant, event, state).await,
         // kind:7 (reaction) handled inline in ingest_event() before storage.
         _ => Ok(()),
@@ -2504,29 +2503,64 @@ fn validate_repo_id(repo_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// Handle kind:30617 (NIP-34 Git Repository Announcement).
+/// Repo-name reservation held by a kind:30617 announcement that is about to be
+/// stored. Produced by [`reserve_git_repo_name`] *before* the event is written,
+/// so an announcement is only ever stored by the pubkey that holds its name.
+#[derive(Debug, Clone)]
+pub struct GitRepoReservation {
+    repo_id: String,
+    owner_hex: String,
+    outcome: buzz_db::git_repo::ReserveOutcome,
+}
+
+/// Why a kind:30617 announcement could not reserve its repo name.
+#[derive(Debug)]
+pub enum GitRepoReservationError {
+    /// The announcement must be refused (invalid name, name held by another
+    /// owner, or over quota). The message carries a NIP-01 `OK` prefix.
+    Rejected(String),
+    /// Backend failure while consulting the name registry.
+    Internal(anyhow::Error),
+}
+
+/// Reserve the repo name of a kind:30617 announcement for its author.
 ///
-/// Reserves the repo name and seeds its empty-manifest pointer when a repo
-/// announcement event is stored. The event's `d` tag is the repo identifier;
-/// the pubkey is the owner. No bare repo is created on disk — runtime reads
-/// and writes hydrate an ephemeral repo from object storage per request.
+/// Must run before the announcement is stored: the returned reservation is
+/// the authorization to store it. On a store failure (or a no-op store) the
+/// caller must hand the reservation back to [`release_unstored_git_repo_name`].
 ///
 /// Security hardening:
 /// - Repo name validated: `[a-zA-Z0-9._-]{1,64}`, no leading dots, no `..`
 /// - Name reserved atomically in Postgres (`git_repo_names`), unique per community
 /// - Per-pubkey repo count limit enforced
-async fn handle_git_repo_announcement(
+pub async fn reserve_git_repo_name(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
-) -> anyhow::Result<()> {
-    // Extract repo identifier from d tag (required for NIP-33 parameterized replaceable events).
-    let repo_id =
-        extract_tag_value(event, "d").ok_or_else(|| anyhow::anyhow!("kind:30617 missing d tag"))?;
+) -> Result<GitRepoReservation, GitRepoReservationError> {
+    use GitRepoReservationError::{Internal, Rejected};
+
+    // Exactly one `d` tag: tag filters (`#d`) match every `d` tag on an event,
+    // so a second one would list this announcement under a name it never
+    // reserved.
+    let d_tag_count = event
+        .tags
+        .iter()
+        .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("d"))
+        .count();
+    if d_tag_count != 1 {
+        return Err(Rejected(
+            "invalid: kind:30617 must carry exactly one d tag".into(),
+        ));
+    }
+    let repo_id = buzz_db::event::extract_d_tag(event)
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| Rejected("invalid: kind:30617 missing d tag".into()))?;
 
     if !validate_repo_id(&repo_id) {
-        return Err(anyhow::anyhow!(
-            "invalid repo identifier: must be [a-zA-Z0-9._-]{{1,64}}, no leading dots, no '..'"
+        return Err(Rejected(
+            "invalid: repo identifier must be [a-zA-Z0-9._-]{1,64}, no leading dots, no '..'"
+                .into(),
         ));
     }
 
@@ -2572,45 +2606,123 @@ async fn handle_git_repo_announcement(
     // concurrency (create-only `put_pointer(IfNoneMatchStar)`; a `LostRace` on
     // the same empty digest is success, a different non-empty pointer is a
     // hard error). So re-announce *ensures* the pointer rather than assuming it.
-    let outcome =
-        if let Some(existing_owner) = state.db.repo_name_owner(community, &repo_id).await? {
-            if existing_owner != owner_hex {
-                return Err(anyhow::anyhow!(
-                    "repo name '{repo_id}' already taken by another owner"
-                ));
-            }
-            // Same owner: the reservation already exists (this attempt did not
-            // create it), so it must never be rolled back by this attempt, and the
-            // per-pubkey quota is unchanged (re-announce never grows the count).
-            ReserveOutcome::AlreadyOwned
-        } else {
-            // Not yet owned by anyone we saw: enforce the per-pubkey quota, then
-            // claim the name atomically. The `ON CONFLICT` guard resolves a
-            // concurrent announce even though the peek above missed it —
-            // `Reserved` means *this attempt* won the insert, `AlreadyOwned` means
-            // a same-owner sibling won it, `TakenByOther` is a cross-owner
-            // collision.
-            let limit = state.config.git_max_repos_per_pubkey as i64;
-            let owned = state
-                .db
-                .count_repos_for_owner(community, &owner_hex)
-                .await?;
-            if owned >= limit {
-                return Err(anyhow::anyhow!("repo limit exceeded: {owned} >= {limit}"));
-            }
-            match state
-                .db
-                .reserve_repo_name(community, &repo_id, &owner_hex)
-                .await?
-            {
-                outcome @ (ReserveOutcome::Reserved | ReserveOutcome::AlreadyOwned) => outcome,
-                ReserveOutcome::TakenByOther => {
-                    return Err(anyhow::anyhow!(
-                        "repo name '{repo_id}' already taken by another owner"
-                    ));
-                }
-            }
-        };
+    let taken = || {
+        Rejected(format!(
+            "blocked: repo name '{repo_id}' already taken by another owner"
+        ))
+    };
+    let existing_owner = state
+        .db
+        .repo_name_owner(community, &repo_id)
+        .await
+        .map_err(|e| Internal(e.into()))?;
+    let outcome = if let Some(existing_owner) = existing_owner {
+        if existing_owner != owner_hex {
+            return Err(taken());
+        }
+        // Same owner: the reservation already exists (this attempt did not
+        // create it), so it must never be rolled back by this attempt, and the
+        // per-pubkey quota is unchanged (re-announce never grows the count).
+        ReserveOutcome::AlreadyOwned
+    } else {
+        // Not yet owned by anyone we saw: enforce the per-pubkey quota, then
+        // claim the name atomically. The `ON CONFLICT` guard resolves a
+        // concurrent announce even though the peek above missed it —
+        // `Reserved` means *this attempt* won the insert, `AlreadyOwned` means
+        // a same-owner sibling won it, `TakenByOther` is a cross-owner
+        // collision.
+        let limit = state.config.git_max_repos_per_pubkey as i64;
+        let owned = state
+            .db
+            .count_repos_for_owner(community, &owner_hex)
+            .await
+            .map_err(|e| Internal(e.into()))?;
+        if owned >= limit {
+            return Err(Rejected(format!(
+                "restricted: repo limit exceeded: {owned} >= {limit}"
+            )));
+        }
+        match state
+            .db
+            .reserve_repo_name(community, &repo_id, &owner_hex)
+            .await
+            .map_err(|e| Internal(e.into()))?
+        {
+            outcome @ (ReserveOutcome::Reserved | ReserveOutcome::AlreadyOwned) => outcome,
+            ReserveOutcome::TakenByOther => return Err(taken()),
+        }
+    };
+
+    Ok(GitRepoReservation {
+        repo_id,
+        owner_hex,
+        outcome,
+    })
+}
+
+impl GitRepoReservation {
+    /// Whether this attempt freshly claimed the name (as opposed to a
+    /// same-owner re-announce of a name it already held).
+    pub fn is_fresh(&self) -> bool {
+        matches!(self.outcome, buzz_db::git_repo::ReserveOutcome::Reserved)
+    }
+}
+
+/// Undo a reservation whose announcement was not stored (store error,
+/// duplicate, or stale replacement). Only a name freshly claimed by this
+/// attempt is released; a pre-existing same-owner reservation is left intact.
+pub async fn release_unstored_git_repo_name(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    reservation: &GitRepoReservation,
+) {
+    if !matches!(
+        reservation.outcome,
+        buzz_db::git_repo::ReserveOutcome::Reserved
+    ) {
+        return;
+    }
+    if let Err(e) = state
+        .db
+        .release_repo_name(
+            tenant.community(),
+            &reservation.repo_id,
+            &reservation.owner_hex,
+        )
+        .await
+    {
+        warn!(
+            repo_id = %reservation.repo_id,
+            error = %e,
+            "failed to release repo name reservation for unstored announcement"
+        );
+    }
+}
+
+/// Finish a stored kind:30617 announcement: seed or confirm its
+/// empty-manifest pointer and emit the initial kind:30618 ref state.
+///
+/// The event's `d` tag is the repo identifier; the pubkey is the owner. No
+/// bare repo is created on disk — runtime reads and writes hydrate an
+/// ephemeral repo from object storage per request.
+///
+/// When this attempt freshly claimed the name and the pointer cannot be
+/// seeded, the stored announcement is withdrawn and the name released, and
+/// the returned error means the announcement was rolled back.
+pub async fn complete_git_repo_announcement(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+    reservation: GitRepoReservation,
+) -> anyhow::Result<()> {
+    use buzz_db::git_repo::ReserveOutcome;
+
+    let GitRepoReservation {
+        repo_id,
+        owner_hex,
+        outcome,
+    } = reservation;
+    let community = tenant.community();
 
     // Only a genuinely fresh claim by *this* attempt may be rolled back on a
     // pointer failure. An `AlreadyOwned` outcome means the row is owned by some
@@ -2647,17 +2759,37 @@ async fn handle_git_repo_announcement(
         // row is safe and correct (all-or-nothing). For an `AlreadyOwned`
         // attempt we release nothing: the row belongs to another attempt that
         // may have seeded (or pushed) successfully.
+        //
+        // The stored announcement is withdrawn *before* the name is released:
+        // a stored announcement must never outlive its author's reservation,
+        // or any member could then claim the name alongside it. If the
+        // withdrawal fails, the name stays with the author.
         if reserved_by_this_attempt {
-            if let Err(release_err) = state
+            match state
                 .db
-                .release_repo_name(community, &repo_id, &owner_hex)
+                .soft_delete_event(community, event.id.as_bytes())
                 .await
             {
-                warn!(
-                    repo_id = %repo_id,
-                    error = %release_err,
-                    "failed to release repo name reservation after seed failure"
-                );
+                Ok(_) => {
+                    if let Err(release_err) = state
+                        .db
+                        .release_repo_name(community, &repo_id, &owner_hex)
+                        .await
+                    {
+                        warn!(
+                            repo_id = %repo_id,
+                            error = %release_err,
+                            "failed to release repo name reservation after seed failure"
+                        );
+                    }
+                }
+                Err(delete_err) => {
+                    warn!(
+                        repo_id = %repo_id,
+                        error = %delete_err,
+                        "failed to withdraw announcement after seed failure; keeping reservation"
+                    );
+                }
             }
         }
         return Err(anyhow::anyhow!(
