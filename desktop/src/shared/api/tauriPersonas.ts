@@ -383,6 +383,10 @@ export type AgentSnapshotImportPreview = {
   sourceAllowlistCount: number;
   /** Full source pubkeys shown before import, not only their count. */
   sourceAllowlist: string[];
+  /** Respond-to mode the file declares ("owner-only" when absent). */
+  sourceRespondTo: string;
+  /** True when the file grants access beyond the owner; Keep/Clear is shown. */
+  hasSourceAccessGrant: boolean;
   /** Validated, pretty-printed manifest for full payload disclosure. */
   manifestJson: string;
   /**
@@ -396,7 +400,10 @@ export type AgentSnapshotImportPreview = {
 /** Confirmation sent to `confirm_agent_snapshot_import`. */
 export type AgentSnapshotImportConfirm = {
   fileBytes: number[];
-  /** When true, copy source allowlist to the new agent. Default: false (Clear). */
+  /**
+   * When true, copy the source respond-to mode and allowlist to the new agent.
+   * Default: false (Clear) — the agent is owner-only.
+   */
   keepAllowlist: boolean;
 };
 

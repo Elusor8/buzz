@@ -88,6 +88,9 @@ export type TeamSnapshotMemberPreview = {
   avatarUrl: string | null;
   hasSourceAllowlist: boolean;
   sourceAllowlistCount: number;
+  /** Respond-to mode the file declares ("owner-only" when absent). */
+  sourceRespondTo: string;
+  hasSourceAccessGrant: boolean;
 };
 
 export type TeamSnapshotImportPreview = {
@@ -96,10 +99,13 @@ export type TeamSnapshotImportPreview = {
   instructions: string | null;
   members: TeamSnapshotMemberPreview[];
   hasSourceAllowlist: boolean;
+  /** True when any member's file grants access beyond the owner. */
+  hasSourceAccessGrant: boolean;
 };
 
 export type TeamSnapshotImportConfirm = {
   fileBytes: number[];
+  /** When false (default), every member is owner-only. */
   keepAllowlist: boolean;
 };
 

@@ -12110,6 +12110,8 @@ export function maybeInstallE2eTauriMocks() {
           hasSourceAllowlist: false,
           sourceAllowlistCount: 0,
           sourceAllowlist: [],
+          sourceRespondTo: "owner-only",
+          hasSourceAccessGrant: false,
           manifestJson: "{}",
           locked: false,
         };
@@ -12160,9 +12162,12 @@ export function maybeInstallE2eTauriMocks() {
               avatarUrl: null,
               hasSourceAllowlist: previewHasAllowlist,
               sourceAllowlistCount: previewHasAllowlist ? 3 : 0,
+              sourceRespondTo: previewHasAllowlist ? "allowlist" : "owner-only",
+              hasSourceAccessGrant: previewHasAllowlist,
             },
           ],
           hasSourceAllowlist: previewHasAllowlist,
+          hasSourceAccessGrant: previewHasAllowlist,
         };
       }
       case "confirm_team_snapshot_import": {

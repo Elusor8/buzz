@@ -610,28 +610,28 @@ fn import_allowlist_malformed_pubkey_is_rejected() {
     );
 }
 
-/// keep_allowlist = false on a non-allowlist source (anyone) with an empty
-/// list preserves the source mode — no list was present so the toggle was
-/// never shown.
+/// keep_allowlist = false on an `anyone` source with an empty list must not
+/// carry the file's mode over: the new agent starts owner-only.
 #[test]
-fn import_non_allowlist_mode_preserved_when_keep_false() {
+fn import_anyone_mode_without_list_clear_downgrades_to_owner_only() {
     use crate::managed_agents::RespondTo;
-    let minted = resolve_snapshot_import_behavior(
-        Some("anyone"),
-        &[], // no allowlist — toggle never shown
-        None,
-        false,
-    )
-    .unwrap();
+    let minted = resolve_snapshot_import_behavior(Some("anyone"), &[], None, false).unwrap();
     assert_eq!(
         minted.respond_to,
-        RespondTo::Anyone,
-        "anyone mode must be preserved when list is empty (toggle not shown)"
+        RespondTo::OwnerOnly,
+        "a file's anyone mode must not apply without an explicit Keep"
     );
-    assert!(
-        minted.respond_to_allowlist.is_empty(),
-        "anyone mode must have no allowlist"
-    );
+    assert!(minted.respond_to_allowlist.is_empty());
+}
+
+/// keep_allowlist = true on an `anyone` source with an empty list preserves
+/// the mode: the user explicitly chose to keep the file's access settings.
+#[test]
+fn import_anyone_mode_without_list_keep_preserves_mode() {
+    use crate::managed_agents::RespondTo;
+    let minted = resolve_snapshot_import_behavior(Some("anyone"), &[], None, true).unwrap();
+    assert_eq!(minted.respond_to, RespondTo::Anyone);
+    assert!(minted.respond_to_allowlist.is_empty());
 }
 
 #[test]
@@ -667,11 +667,10 @@ fn import_non_allowlist_mode_with_nonempty_list_keep_preserves_mode_and_list() {
     );
 }
 
-/// Non-allowlist mode with a non-empty list and keep=false: Clear preserves
-/// the source mode but empties the list.  Non-allowlist modes are valid
-/// without entries — no mode downgrade occurs.
+/// Non-allowlist mode with a non-empty list and keep=false: Clear empties the
+/// list and downgrades the mode to owner-only.
 #[test]
-fn import_non_allowlist_mode_with_nonempty_list_clear_preserves_mode_empties_list() {
+fn import_non_allowlist_mode_with_nonempty_list_clear_downgrades_to_owner_only() {
     use crate::managed_agents::RespondTo;
     let raw = "aabbcc".repeat(11)[..64].to_string();
     let minted = resolve_snapshot_import_behavior(
@@ -683,8 +682,8 @@ fn import_non_allowlist_mode_with_nonempty_list_clear_preserves_mode_empties_lis
     .unwrap();
     assert_eq!(
         minted.respond_to,
-        RespondTo::Anyone,
-        "non-allowlist mode must be preserved on clear (mode is valid without entries)"
+        RespondTo::OwnerOnly,
+        "clear must downgrade anyone to owner-only"
     );
     assert!(
         minted.respond_to_allowlist.is_empty(),
