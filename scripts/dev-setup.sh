@@ -82,6 +82,15 @@ cleanup_legacy_sprout_containers() {
   success "Legacy sprout-* containers removed (volumes preserved)"
 }
 
+remove_default_adminer_container() {
+  if ! docker ps -a --format '{{.Names}}' | grep -qx 'buzz-adminer'; then
+    return
+  fi
+
+  warn "Removing buzz-adminer: Adminer is now opt-in (GHSA-ppcf-545x-q33p). Re-enable with: docker compose --profile adminer up -d adminer"
+  docker rm -f buzz-adminer >/dev/null 2>&1 || true
+}
+
 fail_if_local_redis_blocks_compose() {
   if ! command -v lsof >/dev/null 2>&1; then
     return
@@ -106,6 +115,7 @@ postgres_accepting_connections() {
 
 load_env
 cleanup_legacy_sprout_containers
+remove_default_adminer_container
 fail_if_local_redis_blocks_compose
 
 # ---- Start services ---------------------------------------------------------
@@ -187,7 +197,7 @@ echo -e "${GREEN}=======================================================${NC}"
 echo ""
 echo -e "  ${BLUE}Postgres${NC}    ${DATABASE_URL}"
 echo -e "  ${BLUE}Redis${NC}       ${REDIS_URL}"
-echo -e "  ${BLUE}Adminer${NC}     http://localhost:8082  (DB browser)"
+echo -e "  ${BLUE}Adminer${NC}     opt-in: docker compose --profile adminer up -d adminer  (DB browser on http://localhost:8082)"
 echo -e "  ${BLUE}Keycloak${NC}    http://localhost:8180  (admin / admin — local OAuth testing)"
 echo ""
 echo -e "  ${YELLOW}Next steps:${NC}"

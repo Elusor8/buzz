@@ -52,8 +52,11 @@ services:
       com.buzz.env: "dev"
     restart: unless-stopped
 
+  # Opt-in only: no patched Adminer release exists for GHSA-ppcf-545x-q33p.
+  # Start with `docker compose --profile adminer up -d adminer`.
   adminer:
     image: adminer:latest
+    profiles: ["adminer"]
     container_name: buzz-adminer
     ports:
       - "127.0.0.1:8082:8080"

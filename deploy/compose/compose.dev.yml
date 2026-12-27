@@ -12,8 +12,11 @@ services:
       - "${MINIO_API_PORT:-9000}:9000"
       - "${MINIO_CONSOLE_PORT:-9001}:9001"
 
+  # Opt-in only: no patched Adminer release exists for GHSA-ppcf-545x-q33p.
+  # Start with `docker compose ... --profile adminer up -d adminer`.
   adminer:
     image: adminer:latest
+    profiles: ["adminer"]
     container_name: buzz-adminer
     depends_on:
       postgres:
@@ -21,7 +24,7 @@ services:
     environment:
       ADMINER_DEFAULT_SERVER: postgres
     ports:
-      - "${ADMINER_PORT:-8082}:8080"
+      - "127.0.0.1:${ADMINER_PORT:-8082}:8080"
     restart: unless-stopped
     networks:
       - buzz-net

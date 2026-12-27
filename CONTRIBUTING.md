@@ -153,9 +153,11 @@ cached thereafter). You can also run `just bootstrap` independently at any time;
 it is safe to re-run.
 
 `just setup` then starts Docker services (Postgres on `:5432`, Redis on `:6379`,
-Adminer on `:8082`, Keycloak on `:8180` for local OAuth/OIDC testing, MinIO on
-`:9000` for media storage, and Prometheus on `:9090` for metrics) and runs all
-pending database migrations.
+Keycloak on `:8180` for local OAuth/OIDC testing, MinIO on `:9000` for media
+storage, and Prometheus on `:9090` for metrics) and runs all pending database
+migrations. The Adminer DB browser is off by default because no patched release
+exists for GHSA-ppcf-545x-q33p; start it on `127.0.0.1:8082` only when needed with
+`docker compose --profile adminer up -d adminer`.
 
 ### Running the Relay and Desktop App
 
