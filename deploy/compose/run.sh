@@ -9,6 +9,10 @@ if [[ "${BUZZ_COMPOSE_TLS:-false}" == "true" ]]; then
   COMPOSE_FILES+=(-f compose.caddy.yml)
 fi
 if [[ "${BUZZ_COMPOSE_DEV:-false}" == "true" ]]; then
+  if [[ "${BUZZ_COMPOSE_TLS:-false}" == "true" ]]; then
+    echo "BUZZ_COMPOSE_DEV=true cannot be combined with BUZZ_COMPOSE_TLS=true; the dev overlay is for local hosts only." >&2
+    exit 1
+  fi
   COMPOSE_FILES+=(-f compose.dev.yml)
 fi
 
@@ -122,7 +126,8 @@ Commands:
 
 Environment switches:
   BUZZ_COMPOSE_TLS=true   Include compose.caddy.yml for automatic HTTPS
-  BUZZ_COMPOSE_DEV=true   Include compose.dev.yml for local admin ports/tools
+  BUZZ_COMPOSE_DEV=true   Include compose.dev.yml (loopback-only data store ports;
+                          not allowed with BUZZ_COMPOSE_TLS=true)
 MSG
     ;;
   *)
