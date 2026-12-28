@@ -761,3 +761,14 @@ mod egress_guard_boundary {
         assert!(err.contains("key-backup material"), "{err}");
     }
 }
+
+#[test]
+fn member_preview_carries_every_source_pubkey() {
+    let snapshot = member("Alice");
+    let preview = member_preview(&snapshot);
+    assert_eq!(
+        preview.source_allowlist,
+        snapshot.definition.respond_to_allowlist
+    );
+    assert!(preview.has_source_access_grant);
+}

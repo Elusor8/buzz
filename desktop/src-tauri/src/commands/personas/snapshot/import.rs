@@ -79,6 +79,12 @@ pub struct AgentSnapshotImportPreview {
     /// Full source allowlist entries, surfaced before import so hidden access
     /// configuration is never reduced to a count.
     pub source_allowlist: Vec<String>,
+    /// Respond-to mode declared by the file (`owner-only` when absent),
+    /// applied only when the user explicitly chooses Keep.
+    pub source_respond_to: String,
+    /// True when the file grants access beyond the owner; the UI must then
+    /// show the source mode and offer Keep / Clear, defaulting to Clear.
+    pub has_source_access_grant: bool,
     /// Pretty-printed, validated manifest exactly as decoded from the file.
     /// The UI makes this available before confirmation for full payload review.
     pub manifest_json: String,
@@ -94,8 +100,9 @@ pub struct AgentSnapshotImportPreview {
 pub struct AgentSnapshotImportConfirm {
     /// Raw bytes of the snapshot file (.agent.json or .agent.png).
     pub file_bytes: Vec<u8>,
-    /// When true, copy source `respond_to_allowlist` to the new agent.
-    /// When false (the safe default), the allowlist is cleared.
+    /// When true, copy the source respond-to mode and allowlist to the new
+    /// agent. When false (the safe default), the agent is owner-only with an
+    /// empty allowlist.
     pub keep_allowlist: bool,
 }
 
@@ -131,9 +138,9 @@ pub struct AgentSnapshotImportResult {
 ///
 /// # UI contract
 ///
-/// The Keep/Clear toggle is shown whenever `has_source_allowlist` is true
-/// (i.e. the raw allowlist is non-empty), regardless of the source mode.
-/// The mode (`respond_to` wire string) and the list are independent axes.
+/// The file's respond-to mode and allowlist come from whoever built it, so
+/// they apply only on an explicit Keep. The dialogs show the source mode and
+/// offer Keep / Clear (default) whenever it grants access beyond the owner.
 ///
 /// # Decision table
 ///
@@ -141,16 +148,7 @@ pub struct AgentSnapshotImportResult {
 /// |--------------|----------------|----------------------|-------------------------|
 /// | allowlist    | yes            | preserve mode + list | owner-only + empty      |
 /// | allowlist    | no             | **Err** (reject)     | **Err** (reject)        |
-/// | non-allowlist| yes            | preserve mode + list | preserve mode + empty   |
-/// | non-allowlist| no             | preserve mode        | preserve mode           |
-///
-/// Allowlist-mode + empty list is always rejected: the UI showed no choice
-/// and there is no coherent value to write.
-///
-/// Non-allowlist + non-empty + Clear: preserve the source mode but empty the
-/// list.  Only allowlist-mode requires a mode downgrade on Clear, because
-/// `allowlist` without entries is an invalid state.  Non-allowlist modes
-/// remain valid with an empty list.
+/// | non-allowlist| any            | preserve mode + list | owner-only + empty      |
 pub(crate) fn resolve_snapshot_import_behavior(
     raw_respond_to: Option<&str>,
     raw_allowlist: &[String],
@@ -169,12 +167,10 @@ pub(crate) fn resolve_snapshot_import_behavior(
         Some(wire) => Some(RespondTo::parse_wire(wire)?),
         None => None,
     };
-    let is_source_allowlist_mode = source_mode == Some(RespondTo::Allowlist);
-    let has_source_allowlist = !normalized_allowlist.is_empty();
 
     // Step 3: hard-reject allowlist-mode + empty list before any key
     // generation — no coherent value can be written either way.
-    if is_source_allowlist_mode && !has_source_allowlist {
+    if source_mode == Some(RespondTo::Allowlist) && normalized_allowlist.is_empty() {
         return Err(
             "snapshot respond-to mode is 'allowlist' but the allowlist is empty — \
              cannot import: no pubkeys to grant access to"
@@ -182,24 +178,12 @@ pub(crate) fn resolve_snapshot_import_behavior(
         );
     }
 
-    // Step 4: apply Keep/Clear when the toggle was visible (list non-empty),
-    // or preserve the source mode when it was not.
-    let (resolved_mode, resolved_allowlist) = if has_source_allowlist {
-        if keep_allowlist {
-            // Keep: preserve source mode and validated list.
-            (source_mode, normalized_allowlist)
-        } else if is_source_allowlist_mode {
-            // Clear on allowlist-mode: must downgrade mode to owner-only because
-            // allowlist mode without entries is an invalid state.
-            (Some(RespondTo::OwnerOnly), Vec::new())
-        } else {
-            // Clear on non-allowlist mode: preserve source mode, empty the list.
-            // Non-allowlist modes are valid without entries.
-            (source_mode, Vec::new())
-        }
-    } else {
-        // No list present → toggle was never shown; preserve source mode as-is.
+    // Step 4: only an explicit Keep carries the file's access settings over.
+    // Everything else starts owner-only, whatever mode the file declares.
+    let (resolved_mode, resolved_allowlist) = if keep_allowlist {
         (source_mode, normalized_allowlist)
+    } else {
+        (Some(RespondTo::OwnerOnly), Vec::new())
     };
 
     resolve_mint_behavioral_defaults(
@@ -410,6 +394,9 @@ pub(crate) fn build_agent_snapshot_import_preview(
     let manifest_json = serde_json::to_string_pretty(snapshot)
         .map_err(|e| format!("failed to render snapshot manifest: {e}"))?;
     let source_allowlist = snapshot.definition.respond_to_allowlist.clone();
+    let source_respond_to = source_respond_to_label(snapshot);
+    let has_source_access_grant =
+        source_respond_to != RespondTo::OwnerOnly.as_str() || !source_allowlist.is_empty();
 
     Ok(AgentSnapshotImportPreview {
         display_name: snapshot.profile.display_name.clone(),
@@ -428,9 +415,23 @@ pub(crate) fn build_agent_snapshot_import_preview(
         source_allowlist_count: source_allowlist.len(),
         has_source_allowlist: !source_allowlist.is_empty(),
         source_allowlist,
+        source_respond_to,
+        has_source_access_grant,
         manifest_json,
         locked,
     })
+}
+
+/// The respond-to wire string a snapshot declares; absent means owner-only.
+pub(crate) fn source_respond_to_label(snapshot: &AgentSnapshot) -> String {
+    snapshot
+        .definition
+        .respond_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or(RespondTo::OwnerOnly.as_str())
+        .to_string()
 }
 
 // ── `confirm_agent_snapshot_import` ──────────────────────────────────────────

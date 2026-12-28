@@ -15,9 +15,14 @@ import {
 } from "@/shared/ui/dialog";
 import { Separator } from "@/shared/ui/separator";
 import {
+  importedAgentAccessWarning,
+  respondToAudienceLabel,
+} from "../lib/agentAccessWarning";
+import {
   deriveImportPhase,
   getProfileSyncFailures,
 } from "./teamSnapshotImport.lib";
+import { usePreviewKey } from "./usePreviewKey";
 
 type TeamSnapshotImportDialogProps = {
   open: boolean;
@@ -45,12 +50,19 @@ export function TeamSnapshotImportDialog({
   onConfirm,
   onOpenChange,
 }: TeamSnapshotImportDialogProps) {
-  const [keepAllowlist, setKeepAllowlist] = React.useState(false);
+  // Keep belongs to the preview it was chosen for. A replacement file, even
+  // while the dialog stays open, starts owner-only again.
+  const [keptFor, setKeptFor] = React.useState<typeof preview | null>(null);
+  const keepAllowlist = keptFor !== null && keptFor === preview;
+  const setKeepAllowlist = (keep: boolean) => setKeptFor(keep ? preview : null);
 
-  // Reset choice whenever the dialog opens with new data.
+  // A new preview remounts the body, so a click begun on one file's radio
+  // button can't land on its replacement's.
+  const previewKey = usePreviewKey(preview);
+
   React.useEffect(() => {
     if (open) {
-      setKeepAllowlist(false);
+      setKeptFor(null);
     }
   }, [open]);
 
@@ -110,6 +122,7 @@ export function TeamSnapshotImportDialog({
         {phase === "preview" ? (
           <div className="space-y-3">
             <PreviewBody
+              key={previewKey}
               preview={preview}
               keepAllowlist={keepAllowlist}
               onKeepAllowlistChange={setKeepAllowlist}
@@ -138,7 +151,7 @@ export function TeamSnapshotImportDialog({
 
 // ── Preview body ──────────────────────────────────────────────────────────────
 
-function PreviewBody({
+export function PreviewBody({
   preview,
   keepAllowlist,
   onKeepAllowlistChange,
@@ -147,6 +160,13 @@ function PreviewBody({
   keepAllowlist: boolean;
   onKeepAllowlistChange: (v: boolean) => void;
 }) {
+  const sourceAccessWarning = preview.members.some(
+    (member) => member.sourceRespondTo === "anyone",
+  )
+    ? importedAgentAccessWarning("anyone")
+    : preview.members.some((member) => member.sourceRespondTo === "allowlist")
+      ? importedAgentAccessWarning("allowlist")
+      : null;
   return (
     <div className="space-y-4 py-1">
       {/* Team identity */}
@@ -173,7 +193,10 @@ function PreviewBody({
           <p className="text-sm font-medium">
             Members ({preview.members.length})
           </p>
-          <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-border p-2">
+          <div
+            className="max-h-48 space-y-1 overflow-y-auto rounded-md border border-border p-2"
+            data-testid="team-snapshot-import-source-respond-to"
+          >
             {preview.members.map((member, idx) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: member names may duplicate
               <div key={idx} className="flex flex-col gap-0.5 px-1 py-0.5">
@@ -183,23 +206,29 @@ function PreviewBody({
                     {member.systemPrompt}
                   </p>
                 ) : null}
+                <MemberAccess member={member} />
               </div>
             ))}
           </div>
         </div>
       ) : null}
 
-      {/* Allowlist section */}
-      {preview.hasSourceAllowlist ? (
+      {/* Access section — who each member's file says may instruct it. */}
+      {preview.hasSourceAccessGrant ? (
         <div
           className="space-y-2 rounded-md border border-border p-3"
           data-testid="team-snapshot-import-allowlist-section"
         >
-          <p className="text-sm font-medium">Respond-to allowlist</p>
+          <p className="text-sm font-medium">Who can send instructions</p>
           <p className="text-xs text-muted-foreground">
-            This snapshot includes source-environment pubkey allowlists for one
-            or more members. Those identities are not meaningful on your relay.
+            This file lets people other than you instruct one or more members.
+            Check each member above before choosing Keep.
           </p>
+          {sourceAccessWarning ? (
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              {sourceAccessWarning}
+            </p>
+          ) : null}
           <div className="flex flex-col gap-1.5">
             <label className="flex cursor-pointer items-center gap-2">
               <input
@@ -210,7 +239,8 @@ function PreviewBody({
                 type="radio"
               />
               <span className="text-sm">
-                <strong>Clear</strong> — start with empty allowlists (safer)
+                <strong>Only me</strong> — only you and your agents can instruct
+                every member (safer)
               </span>
             </label>
             <label className="flex cursor-pointer items-center gap-2">
@@ -222,11 +252,42 @@ function PreviewBody({
                 type="radio"
               />
               <span className="text-sm">
-                <strong>Keep</strong> — copy source allowlists to new members
+                <strong>Keep</strong> — use each member&apos;s setting from the
+                file
               </span>
             </label>
           </div>
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+function MemberAccess({
+  member,
+}: {
+  member: TeamSnapshotImportPreview["members"][number];
+}) {
+  return (
+    <div className="text-xs">
+      <p>
+        File setting:{" "}
+        <strong>{respondToAudienceLabel(member.sourceRespondTo)}</strong>
+        {member.hasSourceAllowlist
+          ? ` (${member.sourceAllowlistCount} source pubkey${
+              member.sourceAllowlistCount === 1 ? "" : "s"
+            })`
+          : ""}
+      </p>
+      {member.sourceAllowlist.length > 0 ? (
+        <ul className="font-mono">
+          {member.sourceAllowlist.map((pubkey, keyIdx) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a file may repeat a key
+            <li className="break-all" key={keyIdx}>
+              {pubkey}
+            </li>
+          ))}
+        </ul>
       ) : null}
     </div>
   );

@@ -81,6 +81,8 @@ function makePreview(overrides = {}) {
     hasSourceAllowlist: true,
     sourceAllowlistCount: 2,
     sourceAllowlist: ["a".repeat(64), "b".repeat(64)],
+    sourceRespondTo: "allowlist",
+    hasSourceAccessGrant: true,
     manifestJson: '{\n  "format": "buzz-agent-snapshot"\n}',
     locked: false,
     ...overrides,
@@ -111,6 +113,64 @@ test("preview_body_discloses_prompt_allowlist_and_full_manifest", () => {
       (n) => n.props?.["data-testid"] === "agent-snapshot-import-manifest",
     ).length,
     1,
+  );
+});
+
+// ── source access disclosure ──────────────────────────────────────────────────
+
+test("preview_body_discloses_anyone_mode_without_allowlist_and_defaults_to_owner_only", () => {
+  const element = PreviewBody({
+    preview: makePreview({
+      sourceRespondTo: "anyone",
+      hasSourceAccessGrant: true,
+      hasSourceAllowlist: false,
+      sourceAllowlistCount: 0,
+      sourceAllowlist: [],
+    }),
+    hasMemory: false,
+    memoryLevelLabel: "none",
+    keepAllowlist: false,
+    onKeepAllowlistChange: () => {},
+  });
+  const byTestId = (id) =>
+    findAll(element, (n) => n.props?.["data-testid"] === id);
+
+  assert.equal(byTestId("agent-snapshot-import-allowlist-section").length, 1);
+  const mode = collectText(
+    byTestId("agent-snapshot-import-source-respond-to")[0],
+  ).join(" ");
+  assert.ok(mode.includes("Anyone"), `source mode not shown: ${mode}`);
+  assert.equal(
+    byTestId("agent-snapshot-import-allowlist-clear")[0].props.checked,
+    true,
+  );
+  assert.equal(
+    byTestId("agent-snapshot-import-allowlist-keep")[0].props.checked,
+    false,
+  );
+});
+
+test("preview_body_hides_access_choice_for_owner_only_files", () => {
+  const element = PreviewBody({
+    preview: makePreview({
+      sourceRespondTo: "owner-only",
+      hasSourceAccessGrant: false,
+      hasSourceAllowlist: false,
+      sourceAllowlistCount: 0,
+      sourceAllowlist: [],
+    }),
+    hasMemory: false,
+    memoryLevelLabel: "none",
+    keepAllowlist: false,
+    onKeepAllowlistChange: () => {},
+  });
+  assert.equal(
+    findAll(
+      element,
+      (n) =>
+        n.props?.["data-testid"] === "agent-snapshot-import-allowlist-section",
+    ).length,
+    0,
   );
 });
 
