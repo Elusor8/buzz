@@ -187,7 +187,10 @@ export function PreviewBody({
           <p className="text-sm font-medium">
             Members ({preview.members.length})
           </p>
-          <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-border p-2">
+          <div
+            className="max-h-48 space-y-1 overflow-y-auto rounded-md border border-border p-2"
+            data-testid="team-snapshot-import-source-respond-to"
+          >
             {preview.members.map((member, idx) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: member names may duplicate
               <div key={idx} className="flex flex-col gap-0.5 px-1 py-0.5">
@@ -196,6 +199,9 @@ export function PreviewBody({
                   <p className="line-clamp-1 text-xs text-muted-foreground">
                     {member.systemPrompt}
                   </p>
+                ) : null}
+                {preview.hasSourceAccessGrant ? (
+                  <MemberAccess member={member} />
                 ) : null}
               </div>
             ))}
@@ -211,39 +217,9 @@ export function PreviewBody({
         >
           <p className="text-sm font-medium">Who can send instructions</p>
           <p className="text-xs text-muted-foreground">
-            This file lets people other than you instruct one or more members:
+            This file lets people other than you instruct one or more members.
+            Check each member above before choosing Keep.
           </p>
-          <ul
-            className="max-h-28 space-y-0.5 overflow-y-auto text-sm"
-            data-testid="team-snapshot-import-source-respond-to"
-          >
-            {preview.members
-              .filter((member) => member.hasSourceAccessGrant)
-              .map((member, idx) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: member names may duplicate
-                <li key={idx}>
-                  {member.displayName}:{" "}
-                  <strong>
-                    {respondToAudienceLabel(member.sourceRespondTo)}
-                  </strong>
-                  {member.hasSourceAllowlist ? (
-                    <>
-                      {` (${member.sourceAllowlistCount} source pubkey${
-                        member.sourceAllowlistCount === 1 ? "" : "s"
-                      })`}
-                      <ul className="font-mono text-xs">
-                        {member.sourceAllowlist.map((pubkey, keyIdx) => (
-                          // biome-ignore lint/suspicious/noArrayIndexKey: a file may repeat a key
-                          <li className="break-all" key={keyIdx}>
-                            {pubkey}
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  ) : null}
-                </li>
-              ))}
-          </ul>
           {sourceAccessWarning ? (
             <p className="text-xs text-amber-700 dark:text-amber-400">
               {sourceAccessWarning}
@@ -278,6 +254,36 @@ export function PreviewBody({
             </label>
           </div>
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+function MemberAccess({
+  member,
+}: {
+  member: TeamSnapshotImportPreview["members"][number];
+}) {
+  return (
+    <div className="text-xs">
+      <p>
+        File setting:{" "}
+        <strong>{respondToAudienceLabel(member.sourceRespondTo)}</strong>
+        {member.hasSourceAllowlist
+          ? ` (${member.sourceAllowlistCount} source pubkey${
+              member.sourceAllowlistCount === 1 ? "" : "s"
+            })`
+          : ""}
+      </p>
+      {member.sourceAllowlist.length > 0 ? (
+        <ul className="font-mono">
+          {member.sourceAllowlist.map((pubkey, keyIdx) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a file may repeat a key
+            <li className="break-all" key={keyIdx}>
+              {pubkey}
+            </li>
+          ))}
+        </ul>
       ) : null}
     </div>
   );
