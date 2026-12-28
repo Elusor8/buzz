@@ -265,6 +265,18 @@ test("foreign allowlist behavior imports as owner-only", () => {
   assert.deepEqual(personas[0].respondToAllowlist, []);
 });
 
+test("own allowlist entry is not labelled as owner-only", () => {
+  const publications = catalogPublicationsFromEvents([
+    personaEvent({ createdAt: 1, id: "allowlist", respondTo: "allowlist" }),
+  ]);
+  const own = publications[0].ownerPubkey;
+
+  const personas = catalogPersonasFromPublications(publications, [], own);
+
+  assert.equal(personas[0].respondTo, "allowlist");
+  assert.deepEqual(personas[0].respondToAllowlist, []);
+});
+
 test("a pending local share does not appear before relay confirmation", () => {
   const localPersona = {
     id: "local-reviewer",

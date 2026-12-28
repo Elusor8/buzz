@@ -152,12 +152,14 @@ function parsePersonaContent(event: RelayEvent): CatalogAgentProjection | null {
         (candidate): candidate is string => typeof candidate === "string",
       )
     : [];
+  // Kept as published so the owner's own entry is labelled truthfully;
+  // publicationToPersona pins everyone else's to owner-only.
   const respondTo =
-    parsed.respond_to === "allowlist"
-      ? "owner-only"
-      : parsed.respond_to === "owner-only" || parsed.respond_to === "anyone"
-        ? parsed.respond_to
-        : null;
+    parsed.respond_to === "allowlist" ||
+    parsed.respond_to === "owner-only" ||
+    parsed.respond_to === "anyone"
+      ? parsed.respond_to
+      : null;
   const parallelism =
     typeof parsed.parallelism === "number" &&
     Number.isInteger(parsed.parallelism) &&
