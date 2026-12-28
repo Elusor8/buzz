@@ -51,13 +51,15 @@ export function AgentSnapshotImportDialog({
   onConfirm,
   onOpenChange,
 }: AgentSnapshotImportDialogProps) {
-  // Default: owner-only; the file's access settings apply only on Keep.
-  const [keepAllowlist, setKeepAllowlist] = React.useState(false);
+  // Keep belongs to the preview it was chosen for. A replacement file, even
+  // while the dialog stays open, starts owner-only again.
+  const [keptFor, setKeptFor] = React.useState<typeof preview | null>(null);
+  const keepAllowlist = keptFor !== null && keptFor === preview;
+  const setKeepAllowlist = (keep: boolean) => setKeptFor(keep ? preview : null);
 
-  // Reset choice whenever the dialog opens with new data.
   React.useEffect(() => {
     if (open) {
-      setKeepAllowlist(false);
+      setKeptFor(null);
     }
   }, [open]);
 

@@ -88,6 +88,7 @@ export type TeamSnapshotMemberPreview = {
   avatarUrl: string | null;
   hasSourceAllowlist: boolean;
   sourceAllowlistCount: number;
+  sourceAllowlist: string[];
   /** Respond-to mode the file declares ("owner-only" when absent). */
   sourceRespondTo: string;
   hasSourceAccessGrant: boolean;

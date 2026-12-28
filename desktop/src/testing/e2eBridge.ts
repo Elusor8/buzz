@@ -12162,6 +12162,9 @@ export function maybeInstallE2eTauriMocks() {
               avatarUrl: null,
               hasSourceAllowlist: previewHasAllowlist,
               sourceAllowlistCount: previewHasAllowlist ? 3 : 0,
+              sourceAllowlist: previewHasAllowlist
+                ? ["a".repeat(64), "b".repeat(64), "c".repeat(64)]
+                : [],
               sourceRespondTo: previewHasAllowlist ? "allowlist" : "owner-only",
               hasSourceAccessGrant: previewHasAllowlist,
             },

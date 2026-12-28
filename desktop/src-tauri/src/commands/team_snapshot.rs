@@ -195,6 +195,7 @@ fn member_preview(member: &AgentSnapshot) -> TeamSnapshotMemberPreview {
         avatar_url: effective_avatar(member),
         has_source_allowlist: !member.definition.respond_to_allowlist.is_empty(),
         source_allowlist_count: member.definition.respond_to_allowlist.len(),
+        source_allowlist: member.definition.respond_to_allowlist.clone(),
         source_respond_to,
         has_source_access_grant,
     }
@@ -209,6 +210,8 @@ pub struct TeamSnapshotMemberPreview {
     pub avatar_url: Option<String>,
     pub has_source_allowlist: bool,
     pub source_allowlist_count: usize,
+    /// Every entry, so the user can review who Keep would let in.
+    pub source_allowlist: Vec<String>,
     /// Respond-to mode declared by the file (`owner-only` when absent).
     /// Applied only when the user explicitly chooses Keep.
     pub source_respond_to: String,

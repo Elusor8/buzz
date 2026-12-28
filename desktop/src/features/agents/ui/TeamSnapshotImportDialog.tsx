@@ -49,12 +49,15 @@ export function TeamSnapshotImportDialog({
   onConfirm,
   onOpenChange,
 }: TeamSnapshotImportDialogProps) {
-  const [keepAllowlist, setKeepAllowlist] = React.useState(false);
+  // Keep belongs to the preview it was chosen for. A replacement file, even
+  // while the dialog stays open, starts owner-only again.
+  const [keptFor, setKeptFor] = React.useState<typeof preview | null>(null);
+  const keepAllowlist = keptFor !== null && keptFor === preview;
+  const setKeepAllowlist = (keep: boolean) => setKeptFor(keep ? preview : null);
 
-  // Reset choice whenever the dialog opens with new data.
   React.useEffect(() => {
     if (open) {
-      setKeepAllowlist(false);
+      setKeptFor(null);
     }
   }, [open]);
 
@@ -142,7 +145,7 @@ export function TeamSnapshotImportDialog({
 
 // ── Preview body ──────────────────────────────────────────────────────────────
 
-function PreviewBody({
+export function PreviewBody({
   preview,
   keepAllowlist,
   onKeepAllowlistChange,
@@ -223,11 +226,21 @@ function PreviewBody({
                   <strong>
                     {respondToAudienceLabel(member.sourceRespondTo)}
                   </strong>
-                  {member.hasSourceAllowlist
-                    ? ` (${member.sourceAllowlistCount} source pubkey${
+                  {member.hasSourceAllowlist ? (
+                    <>
+                      {` (${member.sourceAllowlistCount} source pubkey${
                         member.sourceAllowlistCount === 1 ? "" : "s"
-                      })`
-                    : ""}
+                      })`}
+                      <ul className="font-mono text-xs">
+                        {member.sourceAllowlist.map((pubkey, keyIdx) => (
+                          // biome-ignore lint/suspicious/noArrayIndexKey: a file may repeat a key
+                          <li className="break-all" key={keyIdx}>
+                            {pubkey}
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : null}
                 </li>
               ))}
           </ul>
