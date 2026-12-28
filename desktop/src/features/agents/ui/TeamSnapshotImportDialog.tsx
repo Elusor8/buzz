@@ -200,9 +200,7 @@ export function PreviewBody({
                     {member.systemPrompt}
                   </p>
                 ) : null}
-                {preview.hasSourceAccessGrant ? (
-                  <MemberAccess member={member} />
-                ) : null}
+                <MemberAccess member={member} />
               </div>
             ))}
           </div>
