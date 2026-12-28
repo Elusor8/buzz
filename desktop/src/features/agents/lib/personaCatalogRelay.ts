@@ -312,8 +312,13 @@ function publicationToPersona(
     sourceTeam: null,
     envVars: {},
     // Who may instruct an agent is the runner's decision, never the
-    // publisher's: a foreign entry is always presented and added owner-only.
-    respondTo: isOwn ? publication.agent.respondTo : "owner-only",
+    // publisher's: a foreign entry is added owner-only. Once a local copy
+    // exists, adding reuses it, so show what that copy actually allows.
+    respondTo: isOwn
+      ? publication.agent.respondTo
+      : localPersona
+        ? localPersona.respondTo
+        : "owner-only",
     respondToAllowlist: [],
     parallelism: publication.agent.parallelism,
     createdAt: timestamp,

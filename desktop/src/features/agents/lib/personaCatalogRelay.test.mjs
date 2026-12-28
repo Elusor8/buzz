@@ -366,6 +366,27 @@ test("test_added_foreign_catalog_entry_keeps_publisher_identity_and_local_select
   assert.equal(personas[0].systemPrompt, "Review changes.");
 });
 
+test("an existing copy shows its own saved access, not the foreign default", () => {
+  const publications = catalogPublicationsFromEvents([
+    personaEvent({ createdAt: 1, id: "added" }),
+  ]);
+  const localCopy = {
+    id: "local-copy",
+    isActive: true,
+    respondTo: "anyone",
+    catalogSource: { ownerPubkey: ALICE, personaId: "reviewer" },
+  };
+
+  const [persona] = catalogPersonasFromPublications(
+    publications,
+    [localCopy],
+    BOB,
+  );
+
+  assert.equal(persona.id, "local-copy");
+  assert.equal(persona.respondTo, "anyone");
+});
+
 test("test_foreign_entry_with_no_local_copy_stays_unselected", () => {
   const publications = catalogPublicationsFromEvents([
     personaEvent({ createdAt: 1, id: "alice-reviewer" }),
