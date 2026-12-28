@@ -152,12 +152,14 @@ function parsePersonaContent(event: RelayEvent): CatalogAgentProjection | null {
         (candidate): candidate is string => typeof candidate === "string",
       )
     : [];
+  // Kept as published so the owner's own entry is labelled truthfully;
+  // publicationToPersona pins everyone else's to owner-only.
   const respondTo =
-    parsed.respond_to === "allowlist"
-      ? "owner-only"
-      : parsed.respond_to === "owner-only" || parsed.respond_to === "anyone"
-        ? parsed.respond_to
-        : null;
+    parsed.respond_to === "allowlist" ||
+    parsed.respond_to === "owner-only" ||
+    parsed.respond_to === "anyone"
+      ? parsed.respond_to
+      : null;
   const parallelism =
     typeof parsed.parallelism === "number" &&
     Number.isInteger(parsed.parallelism) &&
@@ -309,7 +311,14 @@ function publicationToPersona(
     shared: true,
     sourceTeam: null,
     envVars: {},
-    respondTo: publication.agent.respondTo,
+    // Who may instruct an agent is the runner's decision, never the
+    // publisher's: a foreign entry is added owner-only. Once a local copy
+    // exists, adding reuses it, so show what that copy actually allows.
+    respondTo: isOwn
+      ? publication.agent.respondTo
+      : localPersona
+        ? localPersona.respondTo
+        : "owner-only",
     respondToAllowlist: [],
     parallelism: publication.agent.parallelism,
     createdAt: timestamp,

@@ -327,7 +327,9 @@ export function usePersonaActions() {
             namePool: persona.namePool,
             behavior: {
               respondTo:
-                persona.respondTo === "anyone" ? "anyone" : "owner-only",
+                persona.catalogSource.isOwn && persona.respondTo === "anyone"
+                  ? "anyone"
+                  : "owner-only",
               parallelism: persona.parallelism ?? undefined,
             },
             // Provenance on the copy: without it the copy's fresh local id is

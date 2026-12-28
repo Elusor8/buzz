@@ -71,6 +71,19 @@ pub fn apply_persona_behavior(
     Ok(())
 }
 
+/// Pin a copy of another owner's catalog entry to owner-only access.
+///
+/// Who may instruct an agent belongs to the member who runs it, not to the
+/// publisher whose entry they added, so a create that carries a
+/// `catalog_source` never stores the publisher's open mode. The member can
+/// still widen access later through an explicit edit.
+pub fn restrict_catalog_copy_access(record: &mut AgentDefinition) {
+    if record.catalog_source.is_some() {
+        record.respond_to = Some(RespondTo::OwnerOnly.as_str().to_string());
+        record.respond_to_allowlist = Vec::new();
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePersonaRequest {
@@ -466,5 +479,56 @@ mod tests {
         )
         .expect("a create payload without provenance should deserialize");
         assert_eq!(request.catalog_source, None);
+    }
+
+    fn catalog_copy() -> AgentDefinition {
+        let mut record = record_without_quad();
+        record.catalog_source = Some(CatalogSource {
+            owner_pubkey: "a".repeat(64),
+            persona_id: "helper".to_string(),
+        });
+        record
+    }
+
+    #[test]
+    fn catalog_copy_never_stores_publisher_open_access() {
+        for (mode, allowlist) in [
+            (RespondTo::Anyone, Vec::new()),
+            (RespondTo::Allowlist, vec!["b".repeat(64)]),
+        ] {
+            let mut record = catalog_copy();
+            apply_persona_behavior(
+                &mut record,
+                Some(PersonaBehaviorRequest {
+                    respond_to: Some(mode),
+                    respond_to_allowlist: allowlist,
+                    parallelism: Some(2),
+                }),
+            )
+            .unwrap();
+            restrict_catalog_copy_access(&mut record);
+            assert_eq!(record.respond_to.as_deref(), Some("owner-only"));
+            assert!(record.respond_to_allowlist.is_empty());
+            assert_eq!(record.parallelism, Some(2));
+        }
+
+        let mut unset = catalog_copy();
+        restrict_catalog_copy_access(&mut unset);
+        assert_eq!(unset.respond_to.as_deref(), Some("owner-only"));
+    }
+
+    #[test]
+    fn non_catalog_create_keeps_requested_access() {
+        let mut record = record_without_quad();
+        apply_persona_behavior(
+            &mut record,
+            Some(PersonaBehaviorRequest {
+                respond_to: Some(RespondTo::Anyone),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        restrict_catalog_copy_access(&mut record);
+        assert_eq!(record.respond_to.as_deref(), Some("anyone"));
     }
 }

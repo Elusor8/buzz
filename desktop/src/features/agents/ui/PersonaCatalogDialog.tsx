@@ -577,6 +577,7 @@ function PersonaCatalogDetail({ persona }: { persona: AgentPersona }) {
       <AgentDefinitionMetadata
         isBuiltIn={persona.isBuiltIn}
         model={persona.model}
+        respondTo={persona.respondTo}
         runtime={persona.runtime}
       />
 

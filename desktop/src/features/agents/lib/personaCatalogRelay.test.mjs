@@ -265,6 +265,18 @@ test("foreign allowlist behavior imports as owner-only", () => {
   assert.deepEqual(personas[0].respondToAllowlist, []);
 });
 
+test("own allowlist entry is not labelled as owner-only", () => {
+  const publications = catalogPublicationsFromEvents([
+    personaEvent({ createdAt: 1, id: "allowlist", respondTo: "allowlist" }),
+  ]);
+  const own = publications[0].ownerPubkey;
+
+  const personas = catalogPersonasFromPublications(publications, [], own);
+
+  assert.equal(personas[0].respondTo, "allowlist");
+  assert.deepEqual(personas[0].respondToAllowlist, []);
+});
+
 test("a pending local share does not appear before relay confirmation", () => {
   const localPersona = {
     id: "local-reviewer",
@@ -352,6 +364,27 @@ test("test_added_foreign_catalog_entry_keeps_publisher_identity_and_local_select
   assert.equal(personas[0].displayName, "Relay Reviewer");
   assert.equal(personas[0].avatarUrl, publisherAvatar);
   assert.equal(personas[0].systemPrompt, "Review changes.");
+});
+
+test("an existing copy shows its own saved access, not the foreign default", () => {
+  const publications = catalogPublicationsFromEvents([
+    personaEvent({ createdAt: 1, id: "added" }),
+  ]);
+  const localCopy = {
+    id: "local-copy",
+    isActive: true,
+    respondTo: "anyone",
+    catalogSource: { ownerPubkey: ALICE, personaId: "reviewer" },
+  };
+
+  const [persona] = catalogPersonasFromPublications(
+    publications,
+    [localCopy],
+    BOB,
+  );
+
+  assert.equal(persona.id, "local-copy");
+  assert.equal(persona.respondTo, "anyone");
 });
 
 test("test_foreign_entry_with_no_local_copy_stays_unselected", () => {

@@ -1,14 +1,24 @@
+import type { RespondToMode } from "@/shared/api/types";
 import { cn } from "@/shared/lib/cn";
+
+const RESPOND_TO_LABELS: Record<RespondToMode, string> = {
+  "owner-only": "Only you",
+  anyone: "Anyone",
+  allowlist: "Selected people",
+};
 
 export function AgentDefinitionMetadata({
   className,
   isBuiltIn,
   model,
+  respondTo,
   runtime,
 }: {
   className?: string;
   isBuiltIn: boolean;
   model: string | null;
+  /** When provided, shows who can send the agent instructions; null reads as owner-only. */
+  respondTo?: RespondToMode | null;
   runtime: string | null;
 }) {
   const items = [
@@ -24,6 +34,14 @@ export function AgentDefinitionMetadata({
       label: "Preferred runtime",
       value: runtime ?? "Use app default",
     },
+    ...(respondTo === undefined
+      ? []
+      : [
+          {
+            label: "Who can send instructions",
+            value: RESPOND_TO_LABELS[respondTo ?? "owner-only"],
+          },
+        ]),
   ];
 
   return (
@@ -31,7 +49,12 @@ export function AgentDefinitionMetadata({
       className={cn("rounded-lg border border-border/70 bg-card/70", className)}
       data-testid="agent-definition-metadata"
     >
-      <div className="grid sm:grid-cols-3">
+      <div
+        className={cn(
+          "grid",
+          items.length > 3 ? "sm:grid-cols-4" : "sm:grid-cols-3",
+        )}
+      >
         {items.map((item, index) => (
           <div
             className={cn(
