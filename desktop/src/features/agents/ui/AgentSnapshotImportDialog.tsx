@@ -20,6 +20,7 @@ import {
   respondToAudienceLabel,
 } from "../lib/agentAccessWarning";
 import { AgentDefinitionMetadata } from "./AgentDefinitionMetadata";
+import { usePreviewKey } from "./usePreviewKey";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -56,6 +57,10 @@ export function AgentSnapshotImportDialog({
   const [keptFor, setKeptFor] = React.useState<typeof preview | null>(null);
   const keepAllowlist = keptFor !== null && keptFor === preview;
   const setKeepAllowlist = (keep: boolean) => setKeptFor(keep ? preview : null);
+
+  // A new preview remounts the body, so a click begun on one file's radio
+  // button can't land on its replacement's.
+  const previewKey = usePreviewKey(preview);
 
   React.useEffect(() => {
     if (open) {
@@ -127,6 +132,7 @@ export function AgentSnapshotImportDialog({
 
         {phase === "preview" ? (
           <PreviewBody
+            key={previewKey}
             preview={preview}
             hasMemory={hasMemory}
             memoryLevelLabel={memoryLevelLabel}

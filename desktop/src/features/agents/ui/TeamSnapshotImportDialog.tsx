@@ -22,6 +22,7 @@ import {
   deriveImportPhase,
   getProfileSyncFailures,
 } from "./teamSnapshotImport.lib";
+import { usePreviewKey } from "./usePreviewKey";
 
 type TeamSnapshotImportDialogProps = {
   open: boolean;
@@ -54,6 +55,10 @@ export function TeamSnapshotImportDialog({
   const [keptFor, setKeptFor] = React.useState<typeof preview | null>(null);
   const keepAllowlist = keptFor !== null && keptFor === preview;
   const setKeepAllowlist = (keep: boolean) => setKeptFor(keep ? preview : null);
+
+  // A new preview remounts the body, so a click begun on one file's radio
+  // button can't land on its replacement's.
+  const previewKey = usePreviewKey(preview);
 
   React.useEffect(() => {
     if (open) {
@@ -117,6 +122,7 @@ export function TeamSnapshotImportDialog({
         {phase === "preview" ? (
           <div className="space-y-3">
             <PreviewBody
+              key={previewKey}
               preview={preview}
               keepAllowlist={keepAllowlist}
               onKeepAllowlistChange={setKeepAllowlist}
